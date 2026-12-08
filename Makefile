@@ -65,7 +65,7 @@ else
 endif
 
 KSRC_scalar := src/kernels.c
-SRC_COMMON = src/frontend.c src/model.c src/wav.c src/dispatch.c src/threads.c
+SRC_COMMON = src/frontend.c src/model.c src/aed.c src/wav.c src/dispatch.c src/threads.c
 # `tstt serve` (the local app for the web app): HTTP + WebSocket server, segmenter. POSIX only (not in WASM builds).
 SERVE_SRC  = cli/serve.c cli/ws.c cli/segmenter.c
 SERVE_HDRS = cli/ws.h cli/segmenter.h

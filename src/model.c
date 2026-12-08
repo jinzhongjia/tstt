@@ -12,6 +12,7 @@
 #include <string.h>
 #include "internal.h"
 #include "tstt.h"
+#include "model_priv.h"
 
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(TSTT_NO_STDIO)
 #define TSTT_HAVE_MMAP 1
@@ -21,9 +22,7 @@
 #include <unistd.h>
 #endif
 
-#define MAXL 32      /* max layers */
 #define MAX_KSZ 255  /* max depthwise kernel size */
-#define MAX_DUR 16   /* TDT: max number of duration outputs */
 #define NMEL 80      /* front-end constants the engine implements (frontend.c) */
 #define NFFT 512
 #define HOP 160
@@ -45,87 +44,6 @@ static void prof_dump(void) { double s = 0; for (int i = 0; i < NPROF; i++) s +=
 #define PB(i)
 #define PE(i)
 #endif
-enum { DT_F32 = 0, DT_I8 = 1, DT_Q4 = 2, DT_BYTES = 3, DT_F16 = 4 };
-
-#pragma pack(push, 1)
-typedef struct {
-    char name[64];
-    uint32_t dtype, ndim, shape[4], group, pad;
-    uint64_t offset, nbytes, scale_offset, scale_nbytes;
-} tdir_t;
-#pragma pack(pop)
-typedef char tdir_size_check[sizeof(tdir_t) == 128 ? 1 : -1];
-
-typedef struct { const float *g, *b; } ln_t;
-typedef struct { mat_t w; const float *b; } lin_t;
-typedef struct {
-    ln_t ffn_ln[2], att_ln, conv_ln, out_ln;
-    lin_t ffn1[2], ffn2[2], q, k, v, o, pw1, pw2;
-    mat_t pos;
-    const float *u, *vb, *dw_w, *dw_b;
-} layer_t;
-
-struct tstt_model {
-    /* hparams */
-    int n_layers, d, H, dff, ksz, n_vocab;
-    int sub_type, C; /* subsampling: SUB_STRIDING (C == d) or SUB_DW_STRIDING; C = subsampling conv channels */
-    /* options and derived state */
-    int flags;
-    int no_wsum;     /* loading a head this run will not use: no row sums (they would page in its weights at load) */
-    const tstt_kernels *k;
-    int n_f32, n_f16, n_i8, n_q4, n_q4g16, n_q4g32, n_q4other; /* weight matrices by storage type */
-    int n_file_wsum; /* int8 matrices whose row sums (mat_t.wsum) come from the file */
-    int file_wsum;   /* the file has at least one "<matrix>.ws" tensor (only then is one looked up per matrix) */
-    int quantized;   /* any GEMM weights run in int8 */
-    int attn_q8;     /* int8 attention products */
-    int ffn_fused;   /* FFN weights int8: linear1 -> SiLU -> quantize in row strips (tstt_gemm_silu_quant) */
-    int err;         /* sticky error flag (load: validation; transcribe: allocation) */
-    /* storage */
-    const uint8_t *base;
-    size_t size;
-    int mapped;
-    int fd;       /* the mapped file during tstt_load (int4 data is read with pread, never mapped in), else -1 */
-    void **owned; /* heap blocks to free (unpacked int4 weights etc.) */
-    int n_owned;
-    const tdir_t *dir;
-    int n_tensors;
-    /* weights */
-    const float *window, *fb, *c0_w, *c0_b;
-    lin_t c2, sub_out, dec;
-    const float *dw_w[2], *dw_b[2]; /* dw_striding: depthwise 3x3 stride-2 stages, [kh*3+kw][c] */
-    lin_t pw[2];                    /* dw_striding: pointwise 1x1 C->C after each depthwise stage */
-    layer_t L[MAXL];
-    const char **vocab;
-    /* TDT head (format version 2): prediction LSTM with hidden size tH, joint with hidden size tJ. tdt = decode with it */
-    int tdt, tH, tJ, max_sym, n_dur, dur[MAX_DUR];
-    mat_t t_gx, t_whh;        /* [V+1][4H] input-gate table (embedding @ W_ih^T + biases), [4H][H] recurrent weights */
-    lin_t t_pred, t_enc, t_out; /* joint: [J][H], [J][d], [V+1+n_dur][J] */
-    /* default session state for tstt_transcribe() / tstt_set_threads(); immutable model can also be shared by
-     * multiple independent tstt_state instances concurrently */
-    tstt_state *def;
-#ifndef TSTT_NO_STDIO
-    char dump_dir[512];
-    char info[384];
-#endif
-};
-
-struct tstt_state {
-    const tstt_model *m;
-    /* execution: main context (pool when threads > 1) and one pool-less context per thread for attention tasks */
-    tstt_ctx ctx;
-    tstt_ctx *tctx;
-    int nthreads;
-    int err; /* per-call error flag (allocation failure) */
-    /* Position-row cache (int8 attention). Built by the first utterance longer than pc_T (up to POS_CACHE_BYTES). */
-    int pc_T;
-    size_t pc_bytes;
-    int8_t *pc_q;
-    float *pc_s;
-    int32_t *pc_sum;
-    uint8_t *arena; /* per-utterance work memory, kept between calls (or caller-provided when arena_ext != 0) */
-    size_t arena_cap;
-    int arena_ext;
-};
 
 /* Tiny stdio-free tensor name builder (avoids pulling printf_core when TSTT_NO_STDIO is set). */
 static char *nm_put(char *p, char *end, const char *s) {
@@ -420,6 +338,27 @@ static ln_t LN(tstt_model *m, const char *prefix, int d, int required) {
     return l;
 }
 
+/* loader helpers for aed.c */
+void tstt_fail(tstt_model *m, const char *fmt, ...) {
+#ifdef TSTT_NO_STDIO
+    (void)fmt;
+#else
+    if (!m->err) {
+        va_list ap;
+        va_start(ap, fmt);
+        fputs("tstt: ", stderr);
+        vfprintf(stderr, fmt, ap);
+        fputc('\n', stderr);
+        va_end(ap);
+    }
+#endif
+    m->err = 1;
+}
+void *tstt_own(tstt_model *m, size_t n) { return own(m, n); }
+const tdir_t *tstt_find(tstt_model *m, const char *name) { return find(m, name); }
+const float *tstt_f32(tstt_model *m, const char *name, uint64_t count, int optional) { return F32(m, name, count, optional); }
+mat_t tstt_mat(tstt_model *m, const char *name, int N, int K) { return MAT(m, name, N, K); }
+
 #ifndef TSTT_NO_TDT
 /* TDT head: shapes from the hyper-parameters; tdt.cfg = bytes [max_symbols, n_durations, durations...] */
 static void load_tdt(tstt_model *m) {
@@ -449,7 +388,7 @@ static tstt_model *init(tstt_model *m, int flags) {
     if (m->size < HDR_SIZE || memcmp(b, "TSTT", 4) != 0) { LOG_ERR("tstt: bad magic or truncated header\n"); tstt_free(m); return NULL; }
     uint32_t hdr[18];
     memcpy(hdr, b + 4, sizeof hdr);
-    if (hdr[0] != 1 && hdr[0] != 2) { LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL; }
+    if (hdr[0] < 1 || hdr[0] > 3) { LOG_ERR("tstt: unsupported version %u\n", hdr[0]); tstt_free(m); return NULL; }
     if (hdr[1] < 1 || hdr[1] > (m->size - HDR_SIZE) / sizeof(tdir_t)) { LOG_ERR("tstt: bad tensor count %u\n", hdr[1]); tstt_free(m); return NULL; }
     m->n_tensors = (int)hdr[1];
     const uint32_t *hp = hdr + 2;
@@ -457,6 +396,15 @@ static tstt_model *init(tstt_model *m, int flags) {
     m->n_vocab = (int)hp[9];
     m->sub_type = (int)hp[13]; m->C = (int)hp[11];
     m->tH = (int)hp[14]; m->tJ = (int)hp[15];
+    if (hdr[0] == 3) { /* attention encoder-decoder (aed.c) */
+        m->dir = (const tdir_t *)(b + HDR_SIZE);
+        for (int i = 0; i < m->n_tensors && !m->err; i++) check_entry(m, &m->dir[i]);
+        if (m->err || tstt_aed_init(m, hp)) { tstt_free(m); return NULL; }
+        tstt_frontend_init();
+        m->def = tstt_state_new(m);
+        if (!m->def) { tstt_free(m); return NULL; }
+        return m;
+    }
     /* version 1: CTC head only (hp[14] = hp[15] = 0); version 2: also a TDT head with hidden sizes hp[14], hp[15] */
     const int tdt_ok = hdr[0] == 1 ? hp[14] == 0 && hp[15] == 0
                      : hp[14] >= 16 && hp[14] <= 4096 && hp[14] % 16 == 0 && hp[15] >= 16 && hp[15] <= 4096 && hp[15] % 16 == 0;
@@ -642,11 +590,13 @@ tstt_state *tstt_state_new(const tstt_model *m) {
     st->m = m;
     st->ctx.k = m->k;
     st->nthreads = 1;
+    st->aed_lang = -1;
     return st;
 }
 void tstt_state_free(tstt_state *st) {
     if (!st) return;
     tstt_state_set_threads(st, 1);
+    tstt_aed_ws_free(st);
     tstt_qbuf_free(&st->ctx.qb);
     tstt_qbuf_free(&st->ctx.qa);
     if (!st->arena_ext) free(st->arena);
@@ -689,7 +639,7 @@ int tstt_state_set_threads(tstt_state *st, int n) {
 }
 int tstt_state_get_threads(const tstt_state *st) { return st ? st->nthreads : 0; }
 void tstt_state_bytes(const tstt_state *st, size_t *arena, size_t *pos_cache, int *pos_cache_frames) {
-    if (arena) *arena = st ? st->arena_cap : 0;
+    if (arena) *arena = st ? st->arena_cap + tstt_aed_ws_bytes(st) : 0;
     if (pos_cache) *pos_cache = st ? st->pc_bytes : 0;
     if (pos_cache_frames) *pos_cache_frames = st ? st->pc_T : 0;
 }
@@ -726,7 +676,9 @@ const char *tstt_info(const tstt_model *m) {
 #endif
 }
 
-static void dump(const tstt_model *m, const char *name, const float *x, size_t n) {
+void tstt_dump(const tstt_model *m, const char *name, const float *x, size_t n);
+static void dump(const tstt_model *m, const char *name, const float *x, size_t n) { tstt_dump(m, name, x, n); }
+void tstt_dump(const tstt_model *m, const char *name, const float *x, size_t n) {
 #ifdef TSTT_NO_STDIO
     (void)m; (void)name; (void)x; (void)n;
 #else
@@ -1317,7 +1269,7 @@ static int calc_layout(const tstt_model *m, int n_samples, int nthreads, int pc_
 }
 
 size_t tstt_state_arena_bytes(const tstt_model *m, int n_samples, int threads) {
-    if (!m || n_samples <= 0 || n_samples > TSTT_MAX_SAMPLES) return 0;
+    if (!m || m->aed || n_samples <= 0 || n_samples > TSTT_MAX_SAMPLES) return 0; /* aed: heap work memory */
     layout_t lo;
     return calc_layout(m, n_samples, threads < 1 ? 1 : threads, 0, 0, &lo) == 1 ? lo.total : 0;
 }
@@ -1329,6 +1281,7 @@ int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audi
         return -1;
     for (int i = 0; i < n_samples; i++)
         if (!isfinite(audio[i])) return -1;
+    if (m->aed) return tstt_aed_transcribe(m, st, audio, n_samples, out, out_cap);
 #ifdef TSTT_PROFILE
     static int reg = 0; if (!reg) { atexit(prof_dump); reg = 1; }
 #endif
@@ -1518,6 +1471,7 @@ int tstt_transcribe_chunked(tstt_model *m, const float *audio, int n_samples, fl
     if (out && out_cap) out[0] = 0;
     if (!m || !m->def || n_samples < 0 || n_samples > TSTT_MAX_SAMPLES || (!audio && n_samples > 0) || (!out && out_cap))
         return -1;
+    if (m->aed) return tstt_aed_transcribe(m, m->def, audio, n_samples, out, out_cap); /* chunks itself */
     if (max_chunk_s <= 0.f) max_chunk_s = 20.0f;
     if (max_chunk_s < 2.0f) max_chunk_s = 2.0f;
     const int CF = 320; /* 20 ms at 16 kHz */

@@ -73,6 +73,18 @@ int tstt_state_get_threads(const tstt_state *st);
 void tstt_state_bytes(const tstt_state *st, size_t *arena, size_t *pos_cache, int *pos_cache_frames);
 int tstt_transcribe_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples, char *out, size_t out_cap);
 
+/* Attention encoder-decoder models (Cohere Transcribe 2.0 / 2.0 Nano, .tstt format version 3; other models: these
+ * return -1). The transcript is cased and punctuated. Audio longer than 30 s is split at quiet points into chunks of at
+ * most 35 s, which are encoded one by one and decoded together (tstt_transcribe and tstt_transcribe_chunked do the
+ * same for these models; max_chunk_s is ignored).
+ * Language: a code from tstt_languages() ("en", "zh", ...), or NULL / "auto" to let the model detect it (default).
+ * Transcript mode: 0 verbatim (default; keeps disfluencies), 1 clean. Returns 0, or -1 for an unknown language. */
+int tstt_set_language(tstt_model *m, const char *lang);
+int tstt_state_set_language(tstt_state *st, const char *lang);
+int tstt_set_transcript_mode(tstt_model *m, int clean);
+int tstt_state_set_transcript_mode(tstt_state *st, int clean);
+const char *tstt_languages(const tstt_model *m, int i); /* i-th supported language code, NULL past the end */
+
 /* Threads (default 1). n > 1 starts a pool of n-1 worker threads owned by the model; GEMMs are split along output
  * columns, attention along (head, query block), elementwise work along rows. Transcripts are bit-identical for any
  * thread count. Returns the number of threads now in use (1 if threads are unavailable or compiled out with
