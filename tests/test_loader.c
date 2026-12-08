@@ -179,6 +179,84 @@ int main(int argc, char **argv) {
     }
 
     /* ---------------------------------------------------------------- 2. named malformed files */
+    if (rd32(img + 4) == 3) { /* attention encoder-decoder (aed.c) */
+        size_t half = img_size / 2;
+        mut_t a[] = {
+            {NULL, 12 + 4 * 0, 0, 4, 0},                 /* enc layers 0 */
+            {NULL, 12 + 4 * 1, 40, 4, 0},                /* d not a multiple of 16 */
+            {NULL, 12 + 4 * 2, 0, 4, 0},                 /* heads 0 */
+            {NULL, 12 + 4 * 5, 80, 4, 0},                /* n_mels 80 */
+            {NULL, 12 + 4 * 9, 1u << 30, 4, 0},          /* vocab huge */
+            {NULL, 12 + 4 * 10, 0, 4, 0},                /* dec layers 0 */
+            {NULL, 12 + 4 * 13, 1, 4, 0},                /* subsampling type */
+            {NULL, 12 + 4 * 14, 3, 4, 0},                /* dec heads not a multiple of kv heads */
+            {NULL, 12 + 4 * 15, 0, 4, 0},                /* dec kv heads 0 */
+            {NULL, 12 + 4 * 12, 0x7ffffff0u, 4, 0},      /* dec d huge */
+            {"aed.cfg", 72, (uint64_t)-4, 4, 2},         /* cfg one value short */
+            {"dec.emb.w", 72, 1, 4, 2},                  /* embedding rows != vocab */
+            {"dec.ckv.w", 72, 2, 4, 1},                  /* cross K/V rows x2 */
+            {"l0.att.qn", 72, 2, 4, 1},                  /* norm gain length x2 */
+            {"vocab", 72, (uint64_t)-1, 4, 2},           /* vocab one byte short */
+            {"l0.ffn1.gu.w", 96, 1ull << 40, 8, 0},      /* matrix offset oob */
+            {"l0.ffn1.gu.w", 72, 3, 4, 1},               /* matrix rows x3 */
+        };
+        static const char *an[] = {"aed_enc_layers_0", "aed_d_40", "aed_heads_0", "aed_nmels_80", "aed_vocab_huge",
+                                   "aed_dec_layers_0", "aed_sub_type", "aed_gqa_3", "aed_kv_heads_0", "aed_dec_d_huge",
+                                   "aed_cfg_short", "aed_emb_rows", "aed_ckv_rows", "aed_qn_len", "aed_vocab_short",
+                                   "aed_offset_oob", "aed_rows_x3"};
+        for (int i = 0; i < (int)(sizeof a / sizeof a[0]); i++) run_case(an[i], 1, m_field, &a[i]);
+        /* aed.cfg values (u32 index): token ids out of range, bad head dim, chunk sizes, language count */
+        static const struct { int idx; uint32_t v; const char *nm; } cv[] = {
+            {0, 0, "aed_cfg_dec_ffn_0"}, {1, 24, "aed_cfg_head_dim_24"}, {2, 8, "aed_cfg_enc_head_dim"},
+            {4, 0xffffffffu, "aed_cfg_start_oob"}, {11, 1u << 30, "aed_cfg_eos_oob"}, {12, 3, "aed_cfg_max_len_3"},
+            {12, 1u << 20, "aed_cfg_max_len_huge"}, {13, 100, "aed_cfg_clip_small"}, {13, 0xffffffffu, "aed_cfg_clip_huge"},
+            {14, 0xffffffffu, "aed_cfg_boundary"}, {15, 0, "aed_cfg_energy_window_0"}, {16, 1000, "aed_cfg_n_lang"},
+            {17, 1u << 30, "aed_cfg_lang_id_oob"}};
+        for (int i = 0; i < (int)(sizeof cv / sizeof cv[0]); i++) {
+            byte_t b[4];
+            uint8_t *c = malloc(img_size);
+            memcpy(c, img, img_size);
+            size_t n = img_size;
+            for (int j = 0; j < 4; j++) { b[j].tensor = "aed.cfg"; b[j].index = 4 * cv[i].idx + j; b[j].value = (uint8_t)(cv[i].v >> (8 * j)); m_byte(c, &n, &b[j]); }
+            const int ok = !try_image(c, n, 0);
+            printf("%s case %-28s (must reject)\n", ok ? "ok  " : "FAIL", cv[i].nm);
+            if (!ok) failures++;
+            free(c);
+        }
+        byte_t vb = {"vocab", 0, 255}, ln = {"aed.langs", 0, 'x'};
+        run_case("aed_vocab_len_255", 1, m_byte, &vb);
+        run_case("aed_lang_renamed", 0, m_byte, &ln);
+        run_case("aed_missing_cfg", 1, m_rename, (void *)"aed.cfg");
+        run_case("aed_missing_langs", 1, m_rename, (void *)"aed.langs");
+        run_case("aed_missing_ckv", 1, m_rename, (void *)"dec.ckv.w");
+        run_case("aed_missing_conv_dw", 1, m_rename, (void *)"l0.conv.dw.w");
+        run_case("aed_truncated_half", 1, m_trunc, &half);
+        run_case("name_no_nul", 1, m_name, NULL);
+        const float fnan = NAN;
+        mut_t pn = {"fe.window", 0, 0, 4, 0}, pq = {"l0.att.qn", 0, 0, 4, 0};
+        memcpy(&pn.value, &fnan, 4); memcpy(&pq.value, &fnan, 4);
+        run_case("aed_window_nan", 0, m_payload, &pn);
+        run_case("aed_qnorm_nan", 0, m_payload, &pq);
+        { /* languages and transcript mode through the API */
+            void *p = NULL;
+            if (posix_memalign(&p, 64, img_size) != 0) return 2;
+            memcpy(p, img, img_size);
+            tstt_model *m = tstt_load_from_memory(p, img_size);
+            int bad = !m || tstt_set_language(m, "xx") != -1 || tstt_set_language(m, tstt_languages(m, 0)) != 0 ||
+                      tstt_set_language(m, NULL) != 0 || tstt_set_transcript_mode(m, 1) != 0 || tstt_languages(m, -1) != NULL;
+            if (m && !bad) {
+                static float lng[16000 * 12];
+                for (int i = 0; i < (int)(sizeof lng / sizeof lng[0]); i++) lng[i] = audio[i % 16000] * (float)(i % 7000 < 3500);
+                bad = tstt_transcribe(m, lng, (int)(sizeof lng / sizeof lng[0]), text, sizeof text) < 0 ||
+                      tstt_transcribe_chunked(m, lng, (int)(sizeof lng / sizeof lng[0]), 0.f, text, sizeof text) < 0;
+            }
+            printf("%s case %-28s\n", bad ? "FAIL" : "ok  ", "aed_api_language_mode_long");
+            failures += bad;
+            tstt_free(m);
+            free(p);
+        }
+        goto random_mutations;
+    }
     const uint32_t dtype_ffn = (uint32_t)(entry(img, "l0.ffn1.l1.w") >= 0 ? rd32(img + entry(img, "l0.ffn1.l1.w") + 64) : 0);
     const int quant = dtype_ffn == 1 || dtype_ffn == 2;
     size_t half = img_size / 2, h100 = 100;
@@ -297,6 +375,7 @@ int main(int argc, char **argv) {
     run_case("scales_nan", 0, m_payload, &ps);
     run_case("conv0_inf", 0, m_payload, &pi);
 
+random_mutations:;
     /* ---------------------------------------------------------------- 3. random header/directory mutations */
     const uint32_t nt = rd32(img + 8);
     const size_t meta = HDR + (size_t)ENT * nt;

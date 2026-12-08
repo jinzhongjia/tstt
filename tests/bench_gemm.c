@@ -3,6 +3,7 @@
  *   build/bench_gemm [-t threads] [-b] [-n] [-l] [-u]   -b: baseline kernels (no dotprod / AVX2), -n: x86 AVX2 even with VNNI,
  *   -a: attention shapes (110M), -u: AVX-VNNI without the weight row sums (the older sign-trick kernel instead of gemm_q8u),
  *   -l: the shapes of the 110M FastConformer (parakeet-tdt_ctc-110m, d=512) instead of the 13M Conformer
+ *   -c: the shapes of Cohere Transcribe 2.0 Nano / 2B (encoder d 768 / 1280, decoder d 1024)
  * Build: make build/bench_gemm (links the library, so it measures exactly what the engine runs). Without
  * -DTSTT_BENCH_THREADS it builds against the older API (tstt_gemm(k, ..., qbuf)), for before/after runs. */
 #define _POSIX_C_SOURCE 200809L
@@ -31,6 +32,7 @@ int main(int argc, char **argv) {
 #endif
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-l")) large = 1;
+        else if (!strcmp(argv[i], "-c")) large = 3;
         else if (!strcmp(argv[i], "-u")) nou8 = 1;
         else if (!strcmp(argv[i], "-a")) large = 2;
     }
@@ -51,9 +53,13 @@ int main(int argc, char **argv) {
      * B = (q+v) P^T [T+31 x 64], O = A V [64 x Tp], for T = 200 (16 s) and 560 (45 s) */
     static const int att_shapes[][2] = {{200, 64}, {231, 64}, {64, 208}, {560, 64}, {591, 64}, {64, 560}};
     static const int att_Ms[] = {1, 8, 32};
-    const int (*shapes)[2] = large == 2 ? att_shapes : large ? large_shapes : small_shapes;
-    const unsigned nshapes = large == 2 ? 6 : large ? 7 : 4, nM = large == 2 ? 3 : large ? 6 : 10;
-    const int *Ms = large == 2 ? att_Ms : large ? large_Ms : small_Ms;
+    /* -c: Cohere Transcribe 2.0 Nano (d 768) and 2B (d 1280) encoder shapes, and the decoder's (d 1024) */
+    static const int coh_shapes[][2] = {{4608, 768}, {768, 2304}, {768, 768}, {7680, 1280}, {1280, 3840}, {1280, 1280},
+                                        {6144, 1024}, {1024, 3072}, {16384, 1024}};
+    static const int coh_Ms[] = {1, 4, 16, 64, 160, 400};
+    const int (*shapes)[2] = large == 3 ? coh_shapes : large == 2 ? att_shapes : large ? large_shapes : small_shapes;
+    const unsigned nshapes = large == 3 ? 9 : large == 2 ? 6 : large ? 7 : 4, nM = large == 2 ? 3 : large ? 6 : 10;
+    const int *Ms = large == 3 ? coh_Ms : large == 2 ? att_Ms : large ? large_Ms : small_Ms;
 #ifdef TSTT_BENCH_THREADS
     const int nq = k->gemm_f16 ? 3 : 2; /* f32, int8, and f16 where the table has an f16 GEMM */
 #else
