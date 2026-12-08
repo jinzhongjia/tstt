@@ -86,6 +86,7 @@ typedef struct {
     int T, Tp;
     int8_t *kq, *vq; /* int8: [DL][DH][Tmax][dhd], [DL][DH][dhd][Tpmax] */
     float *ks, *vs;  /* their row scales [DL][DH][Tmax], [DL][DH][dhd] */
+    int32_t *kws, *vws; /* their row sums [DL][DH][Tmax], [DL][DH][dhd] (AVX-VNNI u8 GEMM) */
     float *kf, *vf;  /* f32 attention: the same in f32 */
 } xcache_t;
 
@@ -99,6 +100,7 @@ struct aed_ws {
     float *hq, *hk, *hvt;     /* per head set: [T][hdm], [T][hdm], [hdm][Tp] (hdm = max(hd, dhd)) */
     int8_t *hkq, *hvq;
     float *hks, *hvs;
+    int32_t *hkws, *hvws;
     int nhb;                  /* head sets: H (threads) or 1 */
     tscr_t *ts;               /* per thread */
     /* decoder */
@@ -335,7 +337,7 @@ void tstt_aed_ws_free(tstt_state *st) {
     struct aed_ws *w = st ? st->aed : NULL;
     if (!w) return;
     void *ps[] = {w->mel, w->x, w->h, w->q, w->k, w->v, w->att, w->big, w->a, w->tmp, w->zero, w->mscr, w->sub, w->hq,
-                  w->hk, w->hvt, w->hkq, w->hvq, w->hks, w->hvs, w->sk, w->sv, w->dx, w->dh, w->dqkv, w->datt, w->dtmp,
+                  w->hk, w->hvt, w->hkq, w->hvq, w->hks, w->hvs, w->hkws, w->hvws, w->sk, w->sv, w->dx, w->dh, w->dqkv, w->datt, w->dtmp,
                   w->dg, w->da, w->logits, w->tok, w->ntok, w->done};
     for (size_t i = 0; i < sizeof ps / sizeof ps[0]; i++) free(ps[i]);
     for (int i = 0; w->ts && i < w->nt; i++) {
@@ -343,7 +345,8 @@ void tstt_aed_ws_free(tstt_state *st) {
     }
     free(w->ts);
     for (int i = 0; w->xc && i < w->B; i++) {
-        free(w->xc[i].kq); free(w->xc[i].vq); free(w->xc[i].ks); free(w->xc[i].vs); free(w->xc[i].kf); free(w->xc[i].vf);
+        free(w->xc[i].kq); free(w->xc[i].vq); free(w->xc[i].ks); free(w->xc[i].vs); free(w->xc[i].kws); free(w->xc[i].vws);
+        free(w->xc[i].kf); free(w->xc[i].vf);
     }
     free(w->xc);
     free(w);
@@ -375,7 +378,8 @@ static int ws_get(const tstt_model *mm, tstt_state *st, int B) {
                ALLOC(w->tmp, (size_t)T * d) | ALLOC(w->zero, Tp) | ALLOC(w->mscr, (size_t)nt * TSTT_MEL_SCRATCH_FLOATS) |
                ALLOC(w->sub, subsz) | ALLOC(w->hq, (size_t)nh * T * hdm) | ALLOC(w->hk, (size_t)nh * T * hdm) |
                ALLOC(w->hvt, (size_t)nh * hdm * Tp) | ALLOC(w->hkq, (size_t)nh * T * hdm) | ALLOC(w->hvq, (size_t)nh * hdm * Tp) |
-               ALLOC(w->hks, (size_t)nh * T) | ALLOC(w->hvs, (size_t)nh * hdm) | ALLOC(w->ts, nt) | ALLOC(w->xc, B);
+               ALLOC(w->hks, (size_t)nh * T) | ALLOC(w->hvs, (size_t)nh * hdm) | ALLOC(w->hkws, (size_t)nh * T) |
+               ALLOC(w->hvws, (size_t)nh * hdm) | ALLOC(w->ts, nt) | ALLOC(w->xc, B);
     if (fail) return -1;
     const int R = B * MAX_PROMPT, QKV = (m->DH + 2 * m->DKV) * m->dhd, rows = QB > MAX_PROMPT ? QB : MAX_PROMPT;
     const int xw = Tp > hdm ? Tp : hdm;
@@ -388,7 +392,9 @@ static int ws_get(const tstt_model *mm, tstt_state *st, int B) {
     for (int b = 0; b < B && !fail; b++) {
         xcache_t *x = &w->xc[b];
         if (m->q8attn)
-            fail |= ALLOC(x->kq, xk) | ALLOC(x->vq, xv) | ALLOC(x->ks, (size_t)m->DL * m->DH * T) | ALLOC(x->vs, (size_t)m->DL * m->DH * m->dhd);
+            fail |= ALLOC(x->kq, xk) | ALLOC(x->vq, xv) | ALLOC(x->ks, (size_t)m->DL * m->DH * T) |
+                    ALLOC(x->vs, (size_t)m->DL * m->DH * m->dhd) | ALLOC(x->kws, (size_t)m->DL * m->DH * T) |
+                    ALLOC(x->vws, (size_t)m->DL * m->DH * m->dhd);
         else fail |= ALLOC(x->kf, xk) | ALLOC(x->vf, xv);
     }
     fail |= ALLOC(w->dx, (size_t)R * D) | ALLOC(w->dh, (size_t)R * D) | ALLOC(w->dqkv, (size_t)R * QKV) | ALLOC(w->datt, (size_t)R * D) |
@@ -489,8 +495,14 @@ static void swiglu_ffn(actx_t *c, const mat_t *gu, const float *gub, const mat_t
 /* Y[M][N] = X W^T for a per-head operand W (int8 per row, or f32), on the calling thread */
 static void hgemm(const tstt_kernels *k, const mat_t *W, const float *X, int M, float *Y, tscr_t *s) {
     if (W->q) {
-        k->quantize_rows(X, M, W->K, s->xq, s->xs);
-        k->gemm_q8(W, NULL, s->xq, s->xs, M, Y, 0, W->N);
+        /* with row sums (and a VNNI table) the unsigned-activation GEMM: same integer results, fewer instructions */
+        if (W->wsum && W->G == W->K && k->gemm_q8u) {
+            k->quantize_rows_u8(X, M, W->K, s->xq, s->xs);
+            k->gemm_q8u(W, NULL, (const uint8_t *)s->xq, s->xs, M, Y, 0, W->N);
+        } else {
+            k->quantize_rows(X, M, W->K, s->xq, s->xs);
+            k->gemm_q8(W, NULL, s->xq, s->xs, M, Y, 0, W->N);
+        }
     } else k->gemm_f32(W, NULL, X, M, Y, 0, W->N);
 }
 
@@ -602,6 +614,8 @@ static void eatt_prep(void *a, int h, int th) {
     if (m->q8attn) {
         k->quantize_rows(kh, T, hd, w->hkq + (size_t)b * m->Tmax * hdm, w->hks + (size_t)b * m->Tmax);
         k->quantize_rows(vt, hd, Tp, w->hvq + (size_t)b * hdm * m->Tpmax, w->hvs + (size_t)b * hdm);
+        tstt_row_sums(w->hkq + (size_t)b * m->Tmax * hdm, T, hd, w->hkws + (size_t)b * m->Tmax);
+        tstt_row_sums(w->hvq + (size_t)b * hdm * m->Tpmax, hd, Tp, w->hvws + (size_t)b * hdm);
     }
 }
 static void eatt_block(void *a, int task, int th) {
@@ -618,7 +632,9 @@ static void eatt_block(void *a, int task, int th) {
     Km.N = T; Km.K = hd; Vt.N = hd; Vt.K = Tp;
     if (m->q8attn) {
         Km.G = hd; Km.q = w->hkq + (size_t)b * m->Tmax * hdm; Km.s = w->hks + (size_t)b * m->Tmax;
+        Km.wsum = w->hkws + (size_t)b * m->Tmax;
         Vt.G = Tp; Vt.q = w->hvq + (size_t)b * hdm * m->Tpmax; Vt.s = w->hvs + (size_t)b * hdm;
+        Vt.wsum = w->hvws + (size_t)b * hdm;
     } else {
         Km.f = w->hk + (size_t)b * m->Tmax * hdm;
         Vt.f = w->hvt + (size_t)b * hdm * m->Tpmax;
@@ -697,6 +713,8 @@ static void xc_head(void *a, int h, int th) {
     if (m->q8attn) {
         k->quantize_rows(kh, T, dhd, j->xc->kq + lh * m->Tmax * dhd, j->xc->ks + lh * m->Tmax);
         k->quantize_rows(vt, dhd, Tp, j->xc->vq + lh * dhd * m->Tpmax, j->xc->vs + lh * dhd);
+        tstt_row_sums(j->xc->kq + lh * m->Tmax * dhd, T, dhd, j->xc->kws + lh * m->Tmax);
+        tstt_row_sums(j->xc->vq + lh * dhd * m->Tpmax, dhd, Tp, j->xc->vws + lh * dhd);
     }
 }
 
@@ -847,7 +865,9 @@ static void dec_cross_task(void *a, int task, int th) {
     Km.N = T; Km.K = dhd; Vt.N = dhd; Vt.K = Tp;
     if (m->q8attn) {
         Km.G = dhd; Km.q = xc->kq + lh * m->Tmax * dhd; Km.s = xc->ks + lh * m->Tmax;
+        Km.wsum = xc->kws + lh * m->Tmax;
         Vt.G = Tp; Vt.q = xc->vq + lh * dhd * m->Tpmax; Vt.s = xc->vs + lh * dhd;
+        Vt.wsum = xc->vws + lh * dhd;
     } else {
         Km.f = xc->kf + lh * m->Tmax * dhd;
         Vt.f = xc->vf + lh * dhd * m->Tpmax;
