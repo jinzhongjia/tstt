@@ -230,6 +230,13 @@ converted int8 files (`tiny.q8.tstt`, `accurate.q8.tstt`) with NVIDIA's attribut
 (`MODELS-LICENSE.txt`). If you share converted files, keep NVIDIA's attribution and licence. Formats (f32,
 f16, int8, int4 with GPTQ), conversion options and the file format: [docs/MODELS.md](docs/MODELS.md).
 
+**Multilingual: Cohere Transcribe 2.0.** tstt also runs Cohere's Apache-2.0 encoder-decoder models,
+[Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (442M parameters, 446 MB int8) and
+[2B](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2.14 GB int8): 14 languages, cased and punctuated
+transcripts. On an Apple M5 Pro, one hour of audio takes about 1.5 min (Nano) or 7 min (2B) on one core, 22 s or 95 s
+on six. Convert them with `tools/convert_cohere.py`; the language is detected unless you pass `--lang`. Details,
+accuracy and how long audio is batched: [docs/MODELS.md](docs/MODELS.md#cohere-transcribe-20-multilingual-encoder-decoder).
+
 ## How it works
 
 ```mermaid

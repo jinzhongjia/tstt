@@ -1,6 +1,7 @@
 # Architecture
 
-tstt is a C99 inference engine for NVIDIA NeMo Conformer-CTC and FastConformer TDT/CTC speech models. It decodes a
+tstt is a C99 inference engine for NVIDIA NeMo Conformer-CTC and FastConformer TDT/CTC speech models, and for the
+Cohere Transcribe 2.0 attention encoder-decoders (`src/aed.c`, described in [MODELS.md](MODELS.md#cohere-transcribe-20-multilingual-encoder-decoder)). It decodes a
 whole utterance at a time (offline), on the CPU, with no dependencies beyond libc and libm.
 
 ```mermaid
@@ -21,6 +22,9 @@ flowchart LR
 ```
 src/tstt.h        public API: load / load_ex flags / transcribe / free, threads, WAV helper, debug dump
 src/model.c       .tstt loader (mmap) with full validation, Conformer forward pass, greedy CTC and greedy TDT decoding
+src/aed.c         attention encoder-decoder models (format version 3, Cohere Transcribe 2.0): RMSNorm / SwiGLU / rotary
+                  FastConformer encoder, cross-attention operands per chunk, greedy decoding of several chunks at once
+src/model_priv.h  model and session structures shared by model.c and aed.c
 src/frontend.c    log-mel front end matching NeMo (own real FFT)
 src/kernels.c     every hot loop: f32 / f16 / int8 GEMM, activation quantization, LayerNorm, softmax, SiLU, GLU,
                   depthwise and subsampling convolutions, int4 unpack, LSTM cell; written once over simd.h and

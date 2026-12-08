@@ -79,6 +79,64 @@ Supported: NeMo Conformer-CTC with `striding` ×4 subsampling, and FastConformer
 CTC or hybrid TDT/CTC. The converter rejects other variants with an assertion (another preprocessor, limited
 attention context, causal convolutions, ...). Other checkpoints of these two families may work but are untested.
 
+## Cohere Transcribe 2.0 (multilingual encoder-decoder)
+
+tstt also runs Cohere's open speech recognition models, an attention encoder-decoder (FastConformer encoder,
+Transformer decoder): 14 languages (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh), cased and punctuated
+output, a verbatim and a clean transcript mode.
+
+| | Nano | 2B |
+|---|---|---|
+| Checkpoint | [`CohereLabs/cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) |
+| Architecture | encoder 24 blocks d = 768, decoder 4 layers d = 1024 | encoder 48 blocks d = 1280, decoder 8 layers d = 1024 |
+| Parameters | 442M | 2.1B |
+| Licence | Apache-2.0 | Apache-2.0 |
+| `.tstt` int8 | 446 MB | 2.14 GB |
+| Resident memory, int8, 25 s clip / 10 min file (weights included) | 463 / 630 MiB | 2.04 / 2.28 GiB |
+| WER, LibriSpeech test-clean (whole set, int8 / f16) | 1.66% / 1.59% | 1.44% (int8) |
+| 10 min of audio, int8, 1 thread / 6 threads (Apple M5 Pro) | 15.8 s / 3.7 s | 72 s / 16 s |
+
+Measured with the Open ASR leaderboard's English text normalizer (`tools/wer.py`). Transcripts of `--quant f32`
+files are identical to the reference implementation (Hugging Face transformers, `cohere_asr_v2`, without dither) on
+all 28 clips of the checkpoints' `tests/samples.json` (Nano, verbatim and clean; `tools/cohere_check.py`); f16 files
+match it on 28/28 (Nano) and 26/28 (2B, 27/28 against NeMo), int8 files differ by a word or a punctuation mark on
+about half of them, at the accuracy above.
+
+```sh
+# Nano (912 MB download) or 2B (4.3 GB): config.json, processor_config.json, generation_config.json,
+# tokenizer.json, model.safetensors from the Hugging Face repository into models/cohere-nano/
+python3 tools/convert_cohere.py models/cohere-nano models/cohere-nano.q8.tstt --quant q8
+build/tstt -m models/cohere-nano.q8.tstt -t 6 --lang en recording.wav     # --lang: default detect; --clean
+```
+
+The converter needs `numpy`, `torch`, `safetensors` and `transformers` (for the mel filter bank). `--quant` is
+`f32`, `f16`, `q8` (recommended) or `q4` (experimental: RTN int4, group 32, 258 MB for Nano, noticeably less accurate on
+Chinese / Japanese / Korean in a small test; `--q8-decoder` keeps the decoder in int8);
+`--keep-f32` / `--keep-f16` take regular expressions of tensor names to leave out of the quantization.
+
+How it runs (`src/aed.c`):
+
+- **Front end:** 128-bin log-mel as the Hugging Face feature extractor (zero-padded STFT, per-feature normalization
+  over the valid frames). No dither.
+- **Encoder:** dw_striding ×8 subsampling with SiLU, then per block RMSNorm → SwiGLU FFN (×0.5) → rotary self-attention
+  with per-head QK RMSNorm → convolution module (BatchNorm folded) → SwiGLU FFN (×0.5). int8 GEMMs and int8 attention
+  products as for the NeMo models. The converter folds every RMSNorm gain into the following linear layers, 1/√head_dim
+  into the query norm gain and the encoder's final norm gain into the bridge to the decoder.
+- **Long audio:** over 30 s, the audio is split as the reference does (chunks of at most 35 s ending at the quietest
+  100 ms window of their last 5 s), so transcripts match it. Each chunk is encoded on its own, and the cross-attention
+  keys and values of every decoder layer are computed in one GEMM per layer and stored as int8 operands.
+- **Decoder:** greedy, up to 16 chunks at once (`TSTT_AED_BATCH`): every step runs all unfinished chunks as one batch of
+  GEMM rows, so each decoder weight is read once per step for all of them (one sequence at a time, the decoder is
+  memory-bound). Self-attention with GQA and RoPE over a growing f32 cache. Chunks are joined with a space (none for
+  Chinese and Japanese, or for detected-language text that starts with Han or kana).
+- Transcripts are bit-identical for any thread count and any batch size.
+
+Format version 3 (attention encoder-decoder): hyper-parameters `[enc layers, d, heads, ffn, conv kernel, 128, 512,
+160, 400, vocab, dec layers, sub channels, dec d, 2, dec heads, dec kv heads]`; the tensors are listed at the top of
+`tools/convert_cohere.py`, including `aed.cfg` (decoder FFN size, head sizes, RMSNorm epsilon, prompt token ids, end
+token, maximum length, chunking constants, language token ids) and `aed.langs`. The vocabulary is stored as one length
+byte and the decoded bytes per token (byte-fallback tokens as their byte, special tokens empty).
+
 ## The `.tstt` file format
 
 Little-endian:
@@ -106,5 +164,6 @@ size; every hyper-parameter's range and the front-end constants (80 mels, n_fft 
 tensor a NUL-terminated name, a known dtype, 1–4 dimensions, a byte size matching dtype × shape, a 64-byte-aligned
 offset inside the file (overflow-safe), and for quantized tensors a group that divides K with a scale block of exactly
 the right size; every matrix and vector shape against the values implied by the hyper-parameters; stored row sums
-within the range a sum of K int8 values can have; and a bounded walk over the vocabulary. A malformed file returns
+within the range a sum of K int8 values can have; and a bounded walk over the vocabulary (version 3: also the
+`aed.cfg` values, token ids and language table, and the 128-mel front end). A malformed file returns
 NULL, never crashes; `make test` runs a crafted-file corpus and random mutations under AddressSanitizer.
