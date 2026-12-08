@@ -119,6 +119,9 @@ tstt_pool *tstt_pool_new(int n) {
         /* WebAssembly has no guard pages: an overflowing thread stack silently overwrites the heap. wasi-libc's
          * default thread stack is small, so give workers 1 MiB, like the main thread (wasm/build.sh). */
         if (!pthread_attr_init(&at)) { pthread_attr_setstacksize(&at, 1 << 20); pa = &at; }
+#elif defined(__APPLE__)
+        /* macOS defaults secondary threads to 512 KiB; SME2 weight packing buffers + ASan need more headroom. */
+        if (!pthread_attr_init(&at)) { pthread_attr_setstacksize(&at, 2 << 20); pa = &at; }
 #else
         (void)at;
 #endif

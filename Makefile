@@ -20,7 +20,8 @@
 # Kernel dispatch: src/kernels.c is compiled once per instruction set and src/dispatch.c picks a table at load from
 # the CPU features, so one binary runs everywhere on its architecture:
 #   arm64  : tstt_kernels_neon (ARMv8.0) + tstt_kernels_dotprod (ARMv8.2 sdot) + tstt_kernels_fp16 (sdot + FP16
-#            arithmetic: f16 GEMM); everything else built for ARMv8.0
+#            arithmetic: f16 GEMM) + tstt_kernels_sme2 (Apple M4+ SME2 int8 GEMM when supported by CC); everything
+#            else built for ARMv8.0
 #   x86-64 : tstt_kernels_base (baseline x86-64) + tstt_kernels_avx2 (AVX2+FMA) + tstt_kernels_vnni (+AVX-VNNI)
 #   other  : one table built with $(SIMDFLAGS)
 # -O3 (not -O2): at -O2 GCC vectorizes only with its "very cheap" cost model (no alias versioning) and does not unroll,
@@ -41,10 +42,18 @@ ifneq (,$(filter $(ARCH),arm64 aarch64))
   KFLAGS_neon    := -march=armv8-a -DTSTT_NO_DOTPROD
   KFLAGS_dotprod := -march=armv8.2-a+dotprod
   KFLAGS_fp16    := -march=armv8.2-a+dotprod+fp16
+  KFLAGS_sme2    ?= -march=armv8.2-a+dotprod+fp16+sme2
   KSRC_neon      := src/kernels.c
   KSRC_dotprod   := src/kernels_arm64_sdot.c
   KSRC_fp16      := src/kernels_arm64_fp16.c
+  KSRC_sme2      := src/kernels_arm64_sme2.c
   KEXTRA_neon    := -DTSTT_EMIT_ARM64_TABLES
+  HAVE_SME2 ?= $(shell printf '\043include <stdint.h>\n\043include <arm_sme.h>\n__arm_locally_streaming __arm_new("za") void _p(const int8_t *a){svzero_za();svbool_t p=svptrue_b8();svmopa_za32_s8_m(0,p,p,svld1_s8(p,a),svld1_s8(p,a));}\n' | $(CC) -x c - $(CFLAGS) $(KFLAGS_sme2) -c -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
+  ifeq ($(HAVE_SME2),1)
+    KVARIANTS    += sme2
+    KEXTRA_neon  += -DTSTT_HAVE_SME2
+    DISPATCH     += -DTSTT_HAVE_SME2
+  endif
 else ifeq ($(ARCH),x86_64)
   BASEFLAGS ?=
   DISPATCH  := -DTSTT_DISPATCH_X86
@@ -80,7 +89,7 @@ all: build/tstt build/tstt-scalar
 build/%.o: src/%.c $(HDRS) | build
 	$(CC) $(CFLAGS) $(BASEFLAGS) $(DISPATCH) -c $< -o $@
 
-build/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_x86_vnni.c $(HDRS) | build
+build/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_arm64_sme2.c src/kernels_x86_vnni.c $(HDRS) | build
 	$(CC) $(CFLAGS) $(KFLAGS_$*) $(KEXTRA_$*) $(call KNAME,$*) -c $(KSRC_$*) -o $@
 
 build/libtstt.a: $(LIBOBJ)
@@ -99,7 +108,7 @@ $(SHLIB): $(LIBOBJ)
 else
 SHLIB = build/libtstt.so
 PICOBJ = $(patsubst build/%,build/pic/%,$(LIBOBJ))
-build/pic/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_x86_vnni.c $(HDRS)
+build/pic/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_arm64_sme2.c src/kernels_x86_vnni.c $(HDRS)
 	@mkdir -p build/pic
 	$(CC) $(CFLAGS) -fPIC $(KFLAGS_$*) $(KEXTRA_$*) $(call KNAME,$*) -c $(KSRC_$*) -o $@
 build/pic/%.o: src/%.c $(HDRS)
@@ -143,7 +152,7 @@ build/bench_gemm: tests/bench_gemm.c build/libtstt.a | build
 	$(CC) $(CFLAGS) $(BASEFLAGS) -DTSTT_BENCH_THREADS $^ $(LIBS) -o $@
 
 # sanitizer builds: everything compiled with ASan + UBSan, abort on the first report
-build/asan/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_x86_vnni.c $(HDRS)
+build/asan/kernels_%.o: src/kernels.c src/kernels_arm64_sdot.c src/kernels_arm64_fp16.c src/kernels_arm64_sme2.c src/kernels_x86_vnni.c $(HDRS)
 	@mkdir -p build/asan
 	$(CC) $(CFLAGS) $(SAN) $(KFLAGS_$*) $(KEXTRA_$*) $(call KNAME,$*) -c $(KSRC_$*) -o $@
 build/asan/%.o: src/%.c $(HDRS)
