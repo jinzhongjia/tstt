@@ -9,9 +9,15 @@
 
 #if defined(__ARM_FEATURE_SME2) && !defined(TSTT_SCALAR)
 #include <arm_sme.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 extern void tstt_gemm_q8_sdot(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y,
                               int n0, int n1);
+extern void tstt_gemm_f16_neon(const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1);
 
 __arm_locally_streaming int tstt_sme2_svlb(void) { return (int)svcntb(); }
 
@@ -246,6 +252,143 @@ void tstt_gemm_q8_sme2(const mat_t *W, const float *bias, const int8_t *X, const
     tstt_gemm_q8p_sme2(W, bias, xp, xs, M, Y, n0, n1);
     if (xp != xstack) free(xp);
 }
+/* ---- f16 GEMM: FMOPA (16-bit operands into the 32-bit ZA) ---- */
+static int cpu_has_sme_f16(void) {
+#if defined(__APPLE__)
+    int v = 0;
+    size_t n = sizeof v;
+    return sysctlbyname("hw.optional.arm.SME_F16F32", &v, &n, NULL, 0) == 0 && v;
+#elif defined(__linux__) && defined(AT_HWCAP2)
+    return (getauxval(AT_HWCAP2) & (1UL << 27)) != 0; /* HWCAP2_SME_F16F32 */
+#else
+    return 0;
+#endif
+}
+
+#define EPI_F16_ROW(TILE, r_, pc, bv, Y_) do {                                                                          \
+    const svfloat32_t acc_ = svread_hor_za32_f32_m(svundef_f32(), (pc), (TILE), (uint32_t)(r_));                        \
+    svst1_f32((pc), (Y_), svadd_f32_x((pc), acc_, (bv)));                                                              \
+} while (0)
+
+#define EPI_F16_1(TILE, rm, pc, bv, Y_, N_) do {                                                                        \
+    for (int i_ = 0; i_ < (rm); i_++) EPI_F16_ROW(TILE, i_, pc, bv, (Y_) + (size_t)i_ * (N_));                          \
+} while (0)
+
+#define EPI_F16_2(T0, T1, rm, pc0, pc1, bv0, bv1, Y_, N_) do {                                                          \
+    for (int i_ = 0; i_ < (rm); i_++) {                                                                                 \
+        float *yp_ = (Y_) + (size_t)i_ * (N_);                                                                          \
+        EPI_F16_ROW(T0, i_, pc0, bv0, yp_);                                                                             \
+        EPI_F16_ROW(T1, i_, pc1, bv1, yp_ + 16);                                                                        \
+    }                                                                                                                  \
+} while (0)
+
+/* The packed layouts are the int8 ones with 2 f16 per 32-bit lane: a 16-row strip is [K/2][16][2] f16, so the same
+ * ZA transpose packing works on 2*K bytes. */
+__arm_locally_streaming __arm_new("za") static void gemm_f16_sme2_core(
+    const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1, uint16_t *wp, int nb_max) {
+    const int N = W->N, K = W->K, K2 = K >> 1, Kb = 2 * K;
+    const svbool_t pg16 = svptrue_b16(), pg32 = svptrue_b32();
+    for (int p0 = n0; p0 < n1; p0 += nb_max) {
+        const int nb = n1 - p0 < nb_max ? n1 - p0 : nb_max;
+        for (int c = 0; c < nb; c += 16) {
+            const int cols = nb - c < 16 ? nb - c : 16;
+            pack_rows_za((const int8_t *)(W->h + (size_t)(p0 + c) * K), cols, Kb, (int8_t *)(wp + (size_t)c * K));
+        }
+        for (int r = 0; r < M; r += 32) {
+            const int rm = M - r < 32 ? M - r : 32;
+            const int rm0 = rm < 16 ? rm : 16;
+            const int rm1 = rm > 16 ? rm - 16 : 0;
+            const uint16_t *xa0 = Xh + (size_t)r * K;
+            const uint16_t *xa1 = rm1 > 0 ? Xh + (size_t)(r + 16) * K : NULL;
+            for (int c = 0; c < nb; c += 32) {
+                const int cb = nb - c < 32 ? nb - c : 32;
+                const int cb0 = cb < 16 ? cb : 16;
+                const int cb1 = cb > 16 ? cb - 16 : 0;
+                const uint16_t *wb0 = wp + (size_t)c * K;
+                const uint16_t *wb1 = cb1 > 0 ? wp + (size_t)(c + 16) * K : NULL;
+                const svbool_t pc0 = cb0 == 16 ? pg32 : svwhilelt_b32(0, cb0);
+                const svbool_t pc1 = cb1 == 16 ? pg32 : svwhilelt_b32(0, cb1);
+                const svfloat32_t bv0 = bias ? svld1_f32(pc0, bias + p0 + c) : svdup_f32(0.f);
+                const svfloat32_t bv1 = (cb1 > 0 && bias) ? svld1_f32(pc1, bias + p0 + c + 16) : svdup_f32(0.f);
+                float *y0 = Y + (size_t)r * N + p0 + c;
+                svzero_za();
+                if (rm1 > 0 && cb1 > 0) {
+                    for (int k2 = 0; k2 < K2; k2++) {
+                        const svfloat16_t a0 = svld1_f16(pg16, (const float16_t *)(xa0 + (size_t)k2 * 32));
+                        const svfloat16_t a1 = svld1_f16(pg16, (const float16_t *)(xa1 + (size_t)k2 * 32));
+                        const svfloat16_t b0 = svld1_f16(pg16, (const float16_t *)(wb0 + (size_t)k2 * 32));
+                        const svfloat16_t b1 = svld1_f16(pg16, (const float16_t *)(wb1 + (size_t)k2 * 32));
+                        svmopa_za32_f16_m(0, pg16, pg16, a0, b0);
+                        svmopa_za32_f16_m(1, pg16, pg16, a0, b1);
+                        svmopa_za32_f16_m(2, pg16, pg16, a1, b0);
+                        svmopa_za32_f16_m(3, pg16, pg16, a1, b1);
+                    }
+                    EPI_F16_2(0, 1, 16, pc0, pc1, bv0, bv1, y0, N);
+                    EPI_F16_2(2, 3, rm1, pc0, pc1, bv0, bv1, y0 + (size_t)16 * N, N);
+                } else if (cb1 > 0) {
+                    for (int k2 = 0; k2 < K2; k2++) {
+                        const svfloat16_t a0 = svld1_f16(pg16, (const float16_t *)(xa0 + (size_t)k2 * 32));
+                        const svfloat16_t b0 = svld1_f16(pg16, (const float16_t *)(wb0 + (size_t)k2 * 32));
+                        const svfloat16_t b1 = svld1_f16(pg16, (const float16_t *)(wb1 + (size_t)k2 * 32));
+                        svmopa_za32_f16_m(0, pg16, pg16, a0, b0);
+                        svmopa_za32_f16_m(1, pg16, pg16, a0, b1);
+                    }
+                    EPI_F16_2(0, 1, rm0, pc0, pc1, bv0, bv1, y0, N);
+                } else if (rm1 > 0) {
+                    for (int k2 = 0; k2 < K2; k2++) {
+                        const svfloat16_t a0 = svld1_f16(pg16, (const float16_t *)(xa0 + (size_t)k2 * 32));
+                        const svfloat16_t a1 = svld1_f16(pg16, (const float16_t *)(xa1 + (size_t)k2 * 32));
+                        const svfloat16_t b0 = svld1_f16(pg16, (const float16_t *)(wb0 + (size_t)k2 * 32));
+                        svmopa_za32_f16_m(0, pg16, pg16, a0, b0);
+                        svmopa_za32_f16_m(2, pg16, pg16, a1, b0);
+                    }
+                    EPI_F16_1(0, 16, pc0, bv0, y0, N);
+                    EPI_F16_1(2, rm1, pc0, bv0, y0 + (size_t)16 * N, N);
+                } else {
+                    for (int k2 = 0; k2 < K2; k2++) {
+                        const svfloat16_t a0 = svld1_f16(pg16, (const float16_t *)(xa0 + (size_t)k2 * 32));
+                        const svfloat16_t b0 = svld1_f16(pg16, (const float16_t *)(wb0 + (size_t)k2 * 32));
+                        svmopa_za32_f16_m(0, pg16, pg16, a0, b0);
+                    }
+                    EPI_F16_1(0, rm0, pc0, bv0, y0, N);
+                }
+            }
+        }
+    }
+}
+
+void tstt_gemm_f16_sme2(const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1) {
+    if (M <= 0 || n0 >= n1) return;
+    const int K = W->K;
+    if (!cpu_has_sme_f16() || (K & 1) || K < 8) { /* no f16 matrix unit: the NEON f16 GEMM */
+        tstt_gemm_f16_neon(W, bias, Xh, M, Y, n0, n1);
+        return;
+    }
+    const size_t need = (size_t)((M + 15) & ~15) * (size_t)K * sizeof(uint16_t);
+    uint16_t xstack[16384] __attribute__((aligned(64))); /* 32 KiB */
+    uint16_t *xp = need <= sizeof xstack ? xstack : (uint16_t *)malloc(need);
+    if (!xp) {
+        tstt_gemm_f16_neon(W, bias, Xh, M, Y, n0, n1);
+        return;
+    }
+    uint16_t wstack[32768] __attribute__((aligned(64))); /* 64 KiB: 32 columns for K <= 1024 */
+    int nb_max = (size_t)32 * K <= sizeof(wstack) / sizeof(wstack[0]) ? 32 : 16;
+    uint16_t *wp = (size_t)nb_max * K <= sizeof(wstack) / sizeof(wstack[0]) ? wstack : (uint16_t *)malloc((size_t)nb_max * K * sizeof(uint16_t));
+    if (!wp) {
+        nb_max = 8;
+        wp = (size_t)nb_max * K <= sizeof(wstack) / sizeof(wstack[0]) ? wstack : NULL;
+    }
+    if (!wp) {
+        if (xp != xstack) free(xp);
+        tstt_gemm_f16_neon(W, bias, Xh, M, Y, n0, n1);
+        return;
+    }
+    tstt_pack_q8_sme2((const int8_t *)Xh, M, 2 * K, (int8_t *)xp);
+    gemm_f16_sme2_core(W, bias, xp, M, Y, n0, n1, wp, nb_max);
+    if (wp != wstack) free(wp);
+    if (xp != xstack) free(xp);
+}
+
 #else
 typedef int tstt_arm64_sme2_unused;
 #endif

@@ -1034,6 +1034,7 @@ extern void tstt_to_f16_neon(const float *x, int n, uint16_t *out);
 extern void tstt_gemm_q8_sme2(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0, int n1);
 extern void tstt_pack_q8_sme2(const int8_t *X, int M, int K, int8_t *xp);
 extern void tstt_gemm_q8p_sme2(const mat_t *W, const float *bias, const int8_t *Xp, const float *xs, int M, float *Y, int n0, int n1);
+extern void tstt_gemm_f16_sme2(const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1);
 #endif
 const tstt_kernels tstt_kernels_neon = {"neon", GEMM_F32, gemm_q8, quantize_rows, layernorm, silu,
                                         glu, softmax_add, dwconv, add, NULL, NULL, conv0, dw3x3s2, NULL, q4_row,
@@ -1046,7 +1047,7 @@ const tstt_kernels tstt_kernels_fp16 = {"neon+dotprod+fp16", GEMM_F32, tstt_gemm
                                         NULL, q4_row, quantize_rows_u8, LSTM_CELL, NULL, NULL};
 #ifdef TSTT_HAVE_SME2
 const tstt_kernels tstt_kernels_sme2 = {"neon+dotprod+fp16+sme2", GEMM_F32, tstt_gemm_q8_sme2, quantize_rows, layernorm, silu,
-                                        glu, softmax_add, dwconv, add, tstt_gemm_f16_neon, tstt_to_f16_neon, conv0, dw3x3s2,
+                                        glu, softmax_add, dwconv, add, tstt_gemm_f16_sme2, tstt_to_f16_neon, conv0, dw3x3s2,
                                         NULL, q4_row, quantize_rows_u8, LSTM_CELL, tstt_pack_q8_sme2, tstt_gemm_q8p_sme2};
 #endif
 #elif defined(TSTT_EMIT_X86_VNNI_TABLE)
