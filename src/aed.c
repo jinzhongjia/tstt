@@ -22,13 +22,13 @@
 #include "internal.h"
 #include "model_priv.h"
 
-#define QB 32        /* encoder attention: query rows per block */
+#define QB 128       /* encoder attention: query rows per block */
 #define MAX_LANG 64
 #define NFFT 512
 #define NBIN 257
 #define NMEL 128
 #define HOP 160
-#define SUB_CH 8     /* subsampling: output frames per chunk */
+#define SUB_CH 64    /* subsampling: output frames per chunk */
 #define MAX_PROMPT 8
 #ifndef AED_BATCH
 #define AED_BATCH 16 /* chunks decoded together */
