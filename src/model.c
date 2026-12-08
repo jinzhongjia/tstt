@@ -236,12 +236,12 @@ static mat_t MAT(tstt_model *m, const char *name, int N, int K) {
     }
     if (t->dtype == DT_F16) { /* f16 GEMM where the kernel table has one (and not --dequant), else widened to f32 */
 #ifdef TSTT_NO_F32
-        if (!m->k->gemm_f16 || (m->flags & TSTT_FLAG_DEQUANT)) { fail(m, "%s: f16 fallback disabled (TSTT_NO_F32)", name); return w; }
+        if (!tstt_cpu_has_f16c() || !m->k->gemm_f16 || (m->flags & TSTT_FLAG_DEQUANT)) { fail(m, "%s: f16 fallback disabled (TSTT_NO_F32)", name); return w; }
 #endif
         if (K % 8) { fail(m, "%s: K=%d not a multiple of 8", name, K); return w; }
         const uint16_t *h = (const uint16_t *)(m->base + t->offset);
         m->n_f16++;
-        if (m->k->gemm_f16 && !(m->flags & TSTT_FLAG_DEQUANT)) { w.h = h; return w; }
+        if (tstt_cpu_has_f16c() && m->k->gemm_f16 && !(m->flags & (TSTT_FLAG_DEQUANT | TSTT_FLAG_NO_FP16))) { w.h = h; return w; }
         float *f = (float *)own(m, sizeof(float) * (size_t)N * K);
         if (!f) return w;
         for (size_t i = 0; i < (size_t)N * K; i++) f[i] = f16_to_f32(h[i]);
@@ -556,6 +556,11 @@ tstt_model *tstt_load_ex(const char *path, int flags) {
     }
     void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (p == MAP_FAILED) { perror("mmap"); close(fd); free(m); return NULL; }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    /* Best effort: the weights are read sequentially, and 2 MiB pages (where the file system supports them) cut
+     * the TLB misses of a 117 MB model. Ignored when the kernel or the file system cannot back it. */
+    (void)madvise(p, (size_t)st.st_size, MADV_HUGEPAGE);
+#endif
     m->base = (const uint8_t *)p;
     m->size = (size_t)st.st_size;
     m->mapped = 1;

@@ -57,7 +57,7 @@ of its architecture.
 | Architecture | Kernel tables | Selected by |
 |---|---|---|
 | arm64 | `neon` (ARMv8.0), `neon+dotprod` (ARMv8.2 `sdot`), `neon+dotprod+fp16` (adds the f16 GEMM), `neon+dotprod+fp16+sme2` (Apple M4+ / 64-byte SVL SME2 `smopa`; `--no-sme2` to disable) | `sysctlbyname("hw.optional.arm.FEAT_DotProd")` / `FEAT_FP16` / `FEAT_SME2` + `SME_I8I32` + `sme_max_svl_b == 64` on macOS, `getauxval(AT_HWCAP)` / `AT_HWCAP2` + `svcntb() == 64` on Linux |
-| x86-64 | `x86-64-base` (compiler SSE2), `avx2` (AVX2+FMA), `avx2+vnni` (+AVX-VNNI `vpdpbusd`) | `__builtin_cpu_supports("avx2")` / `("fma")`; AVX-VNNI from CPUID leaf 7 subleaf 1, EAX bit 4 |
+| x86-64 | `x86-64-base` (compiler SSE2), `avx2` (AVX2+FMA+F16C), `avx2+vnni` (+AVX-VNNI `vpdpbusd`) | `__builtin_cpu_supports("avx2")` / `("fma")`; AVX-VNNI from CPUID leaf 7 subleaf 1, EAX bit 4; F16C (the f16 GEMM) from CPUID leaf 1, ECX bit 29 |
 | anything else | one table built with `$(SIMDFLAGS)` | – |
 
 The `[tstt]` line on stderr names the table in use (`kernels=…`). `--baseline` ignores optional features.
@@ -81,6 +81,10 @@ every CPU.
   intrinsic version). For large M the columns go in 64-wide panels so a panel's weights stay in L1. The row sums
   are computed at load, or read from the file if `tools/add_rowsums.py` stored them (load drops from ~8 ms to
   ~0.6 ms on the 110M model); stored sums are range-checked as untrusted input.
+- **x86 F16C:** f16 weights and activations are converted to f32 eight at a time and accumulated with FMA (x86 has
+  no f16 arithmetic): the tile shares each conversion across its rows and moves half the weight bytes of the f32
+  path, measured 1.05-1.85x the f32 GEMM for f16 model files. Without F16C (or with `--no-fp16`) f16 weights are
+  widened to f32 at load.
 - **WASM relaxed SIMD:** `i32x4.relaxed_dot_i8x16_i7x16_add` with the sign trick, so the result does not depend on
   how the host lowers the instruction.
 
@@ -132,7 +136,7 @@ for A/B measurements.
 | `TSTT_FLAG_CTC` | `--ctc` | files with a TDT head: decode with the CTC head instead |
 | `TSTT_FLAG_BASELINE_KERNELS` | `--baseline` | ignore optional CPU features (no `sdot`, no AVX2) |
 | `TSTT_FLAG_NO_VNNI` | `--no-vnni` | x86: use the AVX2 table even when the CPU has AVX-VNNI |
-| `TSTT_FLAG_NO_FP16` | `--no-fp16` | arm64: no f16 GEMM; f16 weights are widened to f32 at load |
+| `TSTT_FLAG_NO_FP16` | `--no-fp16` | no f16 GEMM (arm64 FP16 arithmetic, x86 F16C); f16 weights are widened to f32 at load |
 | `TSTT_FLAG_F32_ATTENTION` | `--attn-f32` | quantized models: keep the attention products in fp32 |
 | `TSTT_FLAG_Q4_GROUPED` | `--q4-grouped` | keep int4 weights on the grouped-scale kernel instead of requantizing to per-channel int8 |
 | `TSTT_FLAG_DEQUANT` | `--dequant` | dequantize weights to fp32 at load (for the Accelerate build) |

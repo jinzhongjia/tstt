@@ -59,8 +59,8 @@ else ifeq ($(ARCH),x86_64)
   DISPATCH  := -DTSTT_DISPATCH_X86
   KVARIANTS := base avx2 vnni
   KFLAGS_base :=
-  KFLAGS_avx2 := -mavx2 -mfma
-  KFLAGS_vnni := -mavx2 -mfma -mavxvnni
+  KFLAGS_avx2 := -mavx2 -mfma -mf16c
+  KFLAGS_vnni := -mavx2 -mfma -mavxvnni -mf16c
   KSRC_base   := src/kernels.c
   KSRC_avx2   := src/kernels.c
   KSRC_vnni   := src/kernels_x86_vnni.c
@@ -184,8 +184,8 @@ release:
 # first run checks the no-AVX2 fallback dispatch and the second the AVX2 table.
 test-x86: tests/test_kernels.c src/*.c $(HDRS)
 	mkdir -p build/x86
-	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -DTSTT_EMIT_X86_VNNI_TABLE -c src/kernels.c -o build/x86/kernels_avx2.o
-	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -mavxvnni -c src/kernels_x86_vnni.c -o build/x86/kernels_vnni.o
+	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -mf16c -DTSTT_EMIT_X86_VNNI_TABLE -c src/kernels.c -o build/x86/kernels_avx2.o
+	cc -arch x86_64 $(CFLAGS) -mavx2 -mfma -mavxvnni -mf16c -c src/kernels_x86_vnni.c -o build/x86/kernels_vnni.o
 	cc -arch x86_64 $(CFLAGS) -DTSTT_KNAME=tstt_kernels_base -c src/kernels.c -o build/x86/kernels_base.o
 	cc -arch x86_64 $(CFLAGS) -DTSTT_SCALAR -DTSTT_KNAME=tstt_kernels_scalar -c src/kernels.c -o build/x86/kernels_scalar.o
 	cc -arch x86_64 $(CFLAGS) -DTSTT_DISPATCH_X86 -c src/dispatch.c -o build/x86/dispatch.o

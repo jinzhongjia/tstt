@@ -117,6 +117,7 @@ typedef struct tstt_kernels {
 extern const tstt_kernels tstt_kernels_default; /* single-ISA builds */
 const tstt_kernels *tstt_pick_kernels(int flags); /* dispatch.c; flags = TSTT_FLAG_* from tstt.h */
 int tstt_kernel_tables(const tstt_kernels **out, int cap); /* all tables this CPU can run (tests) */
+int tstt_cpu_has_f16c(void); /* x86: F16C (the f16 GEMM); 1 on other architectures */
 
 /* Thread pool (threads.c). tstt_pool_new(n) starts n-1 workers (the caller is thread 0); NULL when n < 2 or threads
  * are compiled out (TSTT_NO_THREADS, WASM). tstt_pool_run calls fn(arg, task, thread) for every task in [0, ntasks),

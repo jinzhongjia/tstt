@@ -80,6 +80,7 @@ static int supported(int i) {
 static const tstt_kernels *const all_tables[] = {&tstt_kernels_neon, &tstt_kernels_dotprod, &tstt_kernels_fp16};
 static int supported(int i) { return i == 0 || (cpu_has_dotprod() && (i == 1 || cpu_has_fp16())); }
 #endif
+int tstt_cpu_has_f16c(void) { return 1; } /* arm64: the table's own FP16 availability decides */
 const tstt_kernels *tstt_pick_kernels(int flags) {
     if ((flags & TSTT_FLAG_BASELINE_KERNELS) || !cpu_has_dotprod()) return &tstt_kernels_neon;
 #ifdef TSTT_HAVE_SME2
@@ -92,6 +93,7 @@ const tstt_kernels *tstt_pick_kernels(int flags) {
 #elif defined(TSTT_DISPATCH_X86)
 extern const tstt_kernels tstt_kernels_base, tstt_kernels_avx2, tstt_kernels_vnni;
 #include <cpuid.h>
+#include <emmintrin.h> /* SSE2 (baseline x86-64): tstt_row_sums */
 /* CPUID + XGETBV directly instead of __builtin_cpu_supports, which needs the compiler runtime's CPU model data: in
  * a static zig/musl build (the release binaries) it reports no AVX2 at all and the baseline table (~20x slower) ran. */
 static int cpu_has_avx2(void) {
@@ -110,6 +112,11 @@ static int cpu_has_avxvnni(void) { /* AVX-VNNI (VEX-encoded vpdpbusd): CPUID.(EA
     if (!cpu_has_avx2() || !__get_cpuid_count(7, 1, &a, &b, &c, &d)) return 0;
     return (a >> 4) & 1;
 }
+static int cpu_has_f16c(void) { /* F16C (VCVTPH2PS): CPUID.(EAX=1):ECX bit 29 */
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    return __get_cpuid(1, &a, &b, &c, &d) && ((c >> 29) & 1);
+}
+int tstt_cpu_has_f16c(void) { return cpu_has_f16c(); }
 static const tstt_kernels *const all_tables[] = {&tstt_kernels_base, &tstt_kernels_avx2, &tstt_kernels_vnni};
 static int supported(int i) { return i == 0 || (i == 1 && cpu_has_avx2()) || (i == 2 && cpu_has_avxvnni()); }
 const tstt_kernels *tstt_pick_kernels(int flags) {
@@ -119,6 +126,7 @@ const tstt_kernels *tstt_pick_kernels(int flags) {
 }
 
 #else
+int tstt_cpu_has_f16c(void) { return 1; }
 static const tstt_kernels *const all_tables[] = {&tstt_kernels_default};
 static int supported(int i) { (void)i; return 1; }
 const tstt_kernels *tstt_pick_kernels(int flags) { (void)flags; return &tstt_kernels_default; }
@@ -191,12 +199,30 @@ void tstt_qbuf_free(qbuf_t *qb) {
 }
 
 void tstt_row_sums(const int8_t *q, int N, int K, int32_t *out) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    /* SSE2 psadbw: sum the 16 unsigned bytes of a block, then subtract the 128-per-byte offset. ~10x the scalar
+     * loop, which matters at load time for the 110M model (about 8 ms on AVX-VNNI CPUs). */
+    for (int n = 0; n < N; n++) {
+        const int8_t *r = q + (size_t)n * K;
+        __m128i acc = _mm_setzero_si128();
+        const __m128i flip = _mm_set1_epi8((char)0x80); /* int8 -> uint8 = int8 + 128 */
+        int k = 0;
+        for (; k + 16 <= K; k += 16)
+            acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_xor_si128(_mm_loadu_si128((const __m128i *)(r + k)), flip),
+                                                 _mm_setzero_si128()));
+        uint64_t s = (uint64_t)_mm_cvtsi128_si64(acc) + (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(acc, acc));
+        int32_t t = (int32_t)s - 128 * k;
+        for (; k < K; k++) t += r[k];
+        out[n] = t;
+    }
+#else
     for (int n = 0; n < N; n++) {
         const int8_t *r = q + (size_t)n * K;
         int32_t s = 0;
         for (int k = 0; k < K; k++) s += r[k];
         out[n] = s;
     }
+#endif
 }
 
 typedef struct {
@@ -334,7 +360,13 @@ static int gemm_tasks(const tstt_ctx *c, gjob_t *j) {
     if (j->W->f) return 1; /* f32 on AMX: one call is faster than column blocks on several threads (measured) */
 #endif
     if (size < 2 || macs < 2 * (int64_t)PAR_MIN_MACS || (M <= 2 && macs < PAR_MIN_GEMV)) return 1;
-    int per = (nblk + 4 * size - 1) / (4 * size); /* calign-column blocks per task: ~4 tasks per thread ... */
+    /* ~4 tasks per thread, but never so many that a task falls well under PAR_MIN_MACS: with 16 threads on a
+     * heterogeneous CPU the atomics and the barrier otherwise cost more than a tiny GEMM (measured: M=1 was 3x
+     * slower with 16 threads than with 8). */
+    int64_t maxtasks = macs / PAR_MIN_MACS;
+    if (maxtasks < 1) maxtasks = 1;
+    if (maxtasks > 4 * (int64_t)size) maxtasks = 4 * (int64_t)size;
+    int per = (int)((nblk + maxtasks - 1) / maxtasks);
     const int64_t mk = (int64_t)M * calign * K;
     const int minb = mk > 0 ? (int)(PAR_MIN_MACS / mk) + 1 : 1; /* ... but none too small */
     if (per < minb) per = minb;
