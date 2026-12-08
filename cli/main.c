@@ -13,6 +13,8 @@
  *   --fast-lstm    TDT: vectorized LSTM sigmoid / tanh (not libm; LSTM state differs in the last bits)
  *   --no-file-rowsums  x86 AVX-VNNI: compute int8 weight row sums at load even if the file has them (A/B; same results)
  *   -t N           N threads (default 1; results are identical for any N)
+ * Encoder-decoder models (Cohere Transcribe 2.0): --lang CODE (en, zh, ...; default: detect), --clean (transcript
+ * without disfluencies; default verbatim).
  * Timing (model load, total audio, total compute, RTF) goes to stderr. Compute time excludes WAV file I/O. */
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
@@ -64,8 +66,8 @@ static int run(tstt_model *m, const char *id, const char *path) {
 }
 
 int main(int argc, char **argv) {
-    const char *model = NULL, *list = NULL, *dumpdir = NULL;
-    int first = argc, flags = 0, threads = 1;
+    const char *model = NULL, *list = NULL, *dumpdir = NULL, *lang = NULL;
+    int first = argc, flags = 0, threads = 1, clean = 0;
     if (argc > 1 && !strcmp(argv[1], "serve")) return tstt_serve_main(argc - 1, argv + 1, argv[0]);
     if (argc > 1 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version"))) { printf("tstt %s\n", TSTT_VERSION); return 0; }
     for (int i = 1; i < argc; i++) {
@@ -85,11 +87,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--chunk")) use_chunk = 1;
         else if (!strcmp(argv[i], "--chunk-s") && i + 1 < argc) { use_chunk = 1; chunk_s = (float)atof(argv[++i]); }
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--lang") && i + 1 < argc) lang = argv[++i];
+        else if (!strcmp(argv[i], "--clean")) clean = 1;
         else { first = i; break; }
     }
     if (!model || (!list && first >= argc)) {
         fprintf(stderr, "usage: %s -m model.tstt [--dump DIR] [--q4-grouped] [--attn-f32] [--baseline] [--dequant] [--no-vnni] [--ctc] [--no-fp16] [--no-pos-cache] [--fast-lstm] [--no-file-rowsums]"
-                        " [-t threads] (-l list.tsv | file.wav ...)\n"
+                        " [-t threads] [--lang CODE] [--clean] (-l list.tsv | file.wav ...)\n"
                         "       %s serve [--port N] [--model FILE] ...   local app for the web app (--help for options)\n",
                 argv[0], argv[0]);
         return 2;
@@ -100,6 +104,14 @@ int main(int argc, char **argv) {
     double tload = now() - t0;
     if (dumpdir) tstt_set_dump_dir(m, dumpdir);
     if (threads > 1) threads = tstt_set_threads(m, threads);
+    if (lang && tstt_set_language(m, lang)) {
+        fprintf(stderr, "--lang %s: not supported by this model (", lang);
+        for (int i = 0; tstt_languages(m, i); i++) fprintf(stderr, "%s%s", i ? " " : "", tstt_languages(m, i));
+        fprintf(stderr, ")\n");
+        tstt_free(m);
+        return 2;
+    }
+    if (clean && tstt_set_transcript_mode(m, 1)) { fprintf(stderr, "--clean: not an encoder-decoder model\n"); tstt_free(m); return 2; }
     int err = 0;
     if (list) {
         FILE *f = fopen(list, "r");
