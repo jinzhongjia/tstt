@@ -29,6 +29,7 @@ src/frontend.c    log-mel front end matching NeMo (own real FFT)
 src/kernels.c     every hot loop: f32 / f16 / int8 GEMM, activation quantization, LayerNorm, softmax, SiLU, GLU,
                   depthwise and subsampling convolutions, int4 unpack, LSTM cell; written once over simd.h and
                   compiled once per instruction set
+src/kernels_arm64_sme2.c  ARM64 SME2 `smopa` int8 GEMM with ZA packing (Apple M4+ / 64-byte SVL)
 src/dispatch.c    picks a kernel table from the CPU's features at load; GEMM entry point (splits work over threads,
                   optional Accelerate sgemm)
 src/threads.c     optional thread pool (pthreads; compiled out with -DTSTT_NO_THREADS)
@@ -55,7 +56,7 @@ of its architecture.
 
 | Architecture | Kernel tables | Selected by |
 |---|---|---|
-| arm64 | `neon` (ARMv8.0), `neon+dotprod` (ARMv8.2 `sdot`), `neon+dotprod+fp16` (adds the f16 GEMM) | `sysctlbyname("hw.optional.arm.FEAT_DotProd")` / `FEAT_FP16` on macOS, `getauxval(AT_HWCAP)` on Linux |
+| arm64 | `neon` (ARMv8.0), `neon+dotprod` (ARMv8.2 `sdot`), `neon+dotprod+fp16` (adds the f16 GEMM), `neon+dotprod+fp16+sme2` (Apple M4+ / 64-byte SVL SME2 `smopa`; `--no-sme2` to disable) | `sysctlbyname("hw.optional.arm.FEAT_DotProd")` / `FEAT_FP16` / `FEAT_SME2` + `SME_I8I32` + `sme_max_svl_b == 64` on macOS, `getauxval(AT_HWCAP)` / `AT_HWCAP2` + `svcntb() == 64` on Linux |
 | x86-64 | `x86-64-base` (compiler SSE2), `avx2` (AVX2+FMA), `avx2+vnni` (+AVX-VNNI `vpdpbusd`) | `__builtin_cpu_supports("avx2")` / `("fma")`; AVX-VNNI from CPUID leaf 7 subleaf 1, EAX bit 4 |
 | anything else | one table built with `$(SIMDFLAGS)` | – |
 
@@ -69,6 +70,9 @@ every CPU.
 
 - **NEON:** `sdot` (ARMv8.2) or `vmull`/`vpadal` (ARMv8.0). 4×4 register tiles; 3×8 / 2×8 / 1×16 tiles for the 1–3
   leftover rows.
+- **ARM64 SME2:** `smopa` (`32×32` and `16×64` ZA tiles) with on-the-fly ZA horizontal/vertical transpose packing into
+  16-row `[K/4][16][4]` strips. `dispatch.c` pre-packs activations (`Xp`) once in parallel across threads; falls back to
+  `sdot` for `M < 8`, narrow slices, or grouped int4, keeping outputs bit-identical to `sdot`.
 - **x86 AVX2:** the "sign trick", Σ a·b = Σ |a|·(b·sign(a)), so the unsigned operand of `vpmaddubsw` is |a| ≤ 127
   and the pair sums never saturate. Requires that no operand is −128 (the quantizers and the converter clamp to ±127).
 - **x86 AVX-VNNI:** the "offset trick". Activations go in as unsigned `x + 128` and the kernel subtracts

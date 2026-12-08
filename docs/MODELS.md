@@ -94,7 +94,7 @@ output, a verbatim and a clean transcript mode.
 | `.tstt` int8 | 446 MB | 2.14 GB |
 | Resident memory, int8, 25 s clip / 10 min file (weights included) | 463 / 630 MiB | 2.04 / 2.28 GiB |
 | WER, LibriSpeech test-clean (whole set, int8 / f16) | 1.66% / 1.59% | 1.44% (int8) |
-| 10 min of audio, int8, 1 thread / 6 threads (Apple M5 Pro) | 15.8 s / 3.7 s | 72 s / 16 s |
+| 10 min of audio, int8, 1 thread / 6 threads (Apple M5 Pro, SME2) | 7.1 s / 3.1 s | 22.3 s / 10.4 s |
 
 Measured with the Open ASR leaderboard's English text normalizer (`tools/wer.py`). Transcripts of `--quant f32`
 files are identical to the reference implementation (Hugging Face transformers, `cohere_asr_v2`, without dither) on

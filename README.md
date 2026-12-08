@@ -233,8 +233,8 @@ f16, int8, int4 with GPTQ), conversion options and the file format: [docs/MODELS
 **Multilingual: Cohere Transcribe 2.0.** tstt also runs Cohere's Apache-2.0 encoder-decoder models,
 [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (442M parameters, 446 MB int8) and
 [2B](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2.14 GB int8): 14 languages, cased and punctuated
-transcripts. On an Apple M5 Pro, one hour of audio takes about 1.5 min (Nano) or 7 min (2B) on one core, 22 s or 95 s
-on six. Convert them with `tools/convert_cohere.py`; the language is detected unless you pass `--lang`. Details,
+transcripts. On an Apple M5 Pro (with SME2), one hour of audio takes about 42 s (Nano) or 2.2 min (2B) on one core,
+18 s or 62 s on six. Convert them with `tools/convert_cohere.py`; the language is detected unless you pass `--lang`. Details,
 accuracy and how long audio is batched: [docs/MODELS.md](docs/MODELS.md#cohere-transcribe-20-multilingual-encoder-decoder).
 
 ## How it works
@@ -246,7 +246,7 @@ flowchart LR
     C --> D["CTC or TDT<br/>greedy decoder"]
     D --> E["📝 text"]
     M[("model.tstt<br/>memory-mapped")] -.-> C
-    K["CPU check at load:<br/>NEON · dotprod · FP16<br/>AVX2 · AVX-VNNI"] -.-> C
+    K["CPU check at load:<br/>NEON · dotprod · FP16 · SME2<br/>AVX2 · AVX-VNNI"] -.-> C
 ```
 
 - **No framework.** A log-mel front end that matches NeMo's preprocessing, the Conformer / FastConformer encoder and
@@ -254,7 +254,7 @@ flowchart LR
 - **int8 everywhere it matters.** Weights are int8 per output channel; activations are quantized on the fly, and
   even the attention products run in int8. The integer arithmetic is exact, so the speed-ups never change the result.
 - **Runtime CPU dispatch.** The kernels are compiled once per instruction set and the best table is chosen when the
-  model loads, so one portable binary uses `sdot` on Apple silicon and `vpdpbusd` (AVX-VNNI) on recent Intel CPUs.
+  model loads, so one portable binary uses `sdot` / SME2 `smopa` on Apple silicon and `vpdpbusd` (AVX-VNNI) on recent Intel CPUs.
 - **Memory-mapped weights.** The `.tstt` file is used in place: loading is a map plus validation, and the OS shares
   the pages between processes.
 - **Deterministic threads.** Work is split so that every output is computed the same way, so transcripts are
