@@ -9,6 +9,7 @@
  *   --baseline     no optional CPU features (no dotprod/AVX2)   --dequant    int8/int4 -> fp32 at load
  *   --no-vnni      x86: AVX2 table even if the CPU has AVX-VNNI  --ctc        CTC head even if the file has a TDT head
  *   --no-fp16      arm64: no f16 GEMM (f16 weights -> f32 at load)
+ *   --no-sme2      arm64: no SME2 GEMM (even if the CPU has SME2)
  *   --no-pos-cache recompute the attention position rows per utterance (A/B; same results)
  *   --fast-lstm    TDT: vectorized LSTM sigmoid / tanh (not libm; LSTM state differs in the last bits)
  *   --no-file-rowsums  x86 AVX-VNNI: compute int8 weight row sums at load even if the file has them (A/B; same results)
@@ -81,6 +82,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-vnni")) flags |= TSTT_FLAG_NO_VNNI;
         else if (!strcmp(argv[i], "--ctc")) flags |= TSTT_FLAG_CTC;
         else if (!strcmp(argv[i], "--no-fp16")) flags |= TSTT_FLAG_NO_FP16;
+        else if (!strcmp(argv[i], "--no-sme2")) flags |= TSTT_FLAG_NO_SME2;
         else if (!strcmp(argv[i], "--no-pos-cache")) flags |= TSTT_FLAG_NO_POS_CACHE;
         else if (!strcmp(argv[i], "--fast-lstm")) flags |= TSTT_FLAG_FAST_LSTM;
         else if (!strcmp(argv[i], "--no-file-rowsums")) flags |= TSTT_FLAG_NO_FILE_ROWSUMS;
@@ -92,7 +94,7 @@ int main(int argc, char **argv) {
         else { first = i; break; }
     }
     if (!model || (!list && first >= argc)) {
-        fprintf(stderr, "usage: %s -m model.tstt [--dump DIR] [--q4-grouped] [--attn-f32] [--baseline] [--dequant] [--no-vnni] [--ctc] [--no-fp16] [--no-pos-cache] [--fast-lstm] [--no-file-rowsums]"
+        fprintf(stderr, "usage: %s -m model.tstt [--dump DIR] [--q4-grouped] [--attn-f32] [--baseline] [--dequant] [--no-vnni] [--ctc] [--no-fp16] [--no-sme2] [--no-pos-cache] [--fast-lstm] [--no-file-rowsums]"
                         " [-t threads] [--lang CODE] [--clean] (-l list.tsv | file.wav ...)\n"
                         "       %s serve [--port N] [--model FILE] ...   local app for the web app (--help for options)\n",
                 argv[0], argv[0]);

@@ -1,7 +1,7 @@
 /* GEMM microbenchmark: throughput (GMAC/s) of tstt_gemm against the number of activation rows M, for the matrix
  * shapes of the model (streaming uses M = 1..8 rows per chunk). Best of 7 timing rounds, each ~20 ms.
- *   build/bench_gemm [-t threads] [-b] [-n] [-l] [-u]   -b: baseline kernels (no dotprod / AVX2), -n: x86 AVX2 even with VNNI,
- *   -a: attention shapes (110M), -u: AVX-VNNI without the weight row sums (the older sign-trick kernel instead of gemm_q8u),
+ *   build/bench_gemm [-t threads] [-b] [-n] [-s] [-l] [-u]   -b: baseline kernels (no dotprod / AVX2), -n: x86 AVX2 even with VNNI,
+ *   -s: arm64 without SME2, -a: attention shapes (110M), -u: AVX-VNNI without the weight row sums (the older sign-trick kernel instead of gemm_q8u),
  *   -l: the shapes of the 110M FastConformer (parakeet-tdt_ctc-110m, d=512) instead of the 13M Conformer
  *   -c: the shapes of Cohere Transcribe 2.0 Nano / 2B (encoder d 768 / 1280, decoder d 1024)
  * Build: make build/bench_gemm (links the library, so it measures exactly what the engine runs). Without
@@ -29,6 +29,9 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "-b")) flags |= TSTT_FLAG_BASELINE_KERNELS;
 #ifdef TSTT_FLAG_NO_VNNI
         else if (!strcmp(argv[i], "-n")) flags |= TSTT_FLAG_NO_VNNI;
+#endif
+#ifdef TSTT_FLAG_NO_SME2
+        else if (!strcmp(argv[i], "-s")) flags |= TSTT_FLAG_NO_SME2;
 #endif
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-l")) large = 1;
