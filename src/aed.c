@@ -95,6 +95,7 @@ typedef struct { float *S, *A, *O; int8_t *xq; float *xs; } tscr_t; /* per-threa
 struct aed_ws {
     int nt, B, cap; /* threads, slots, self-attention cache capacity (positions) */
     size_t bytes;   /* allocated, without the self-attention cache */
+    tstt_pool *spool; /* small jobs (decoder steps, subsampling): at most 6 threads, NULL when the pool already is */
     /* encoder (one chunk at a time) */
     float *mel, *x, *h, *q, *k, *v, *att, *big, *a, *tmp, *zero, *mscr, *sub;
     float *hq, *hk, *hvt;     /* per head set: [T][hdm], [T][hdm], [hdm][Tp] (hdm = max(hd, dhd)) */
@@ -336,6 +337,7 @@ const char *tstt_languages(const tstt_model *m, int i) {
 void tstt_aed_ws_free(tstt_state *st) {
     struct aed_ws *w = st ? st->aed : NULL;
     if (!w) return;
+    tstt_pool_free(w->spool);
     void *ps[] = {w->mel, w->x, w->h, w->q, w->k, w->v, w->att, w->big, w->a, w->tmp, w->zero, w->mscr, w->sub, w->hq,
                   w->hk, w->hvt, w->hkq, w->hvq, w->hks, w->hvs, w->hkws, w->hvws, w->sk, w->sv, w->dx, w->dh, w->dqkv, w->datt, w->dtmp,
                   w->dg, w->da, w->logits, w->tok, w->ntok, w->done};
@@ -400,6 +402,9 @@ static int ws_get(const tstt_model *mm, tstt_state *st, int B) {
     fail |= ALLOC(w->dx, (size_t)R * D) | ALLOC(w->dh, (size_t)R * D) | ALLOC(w->dqkv, (size_t)R * QKV) | ALLOC(w->datt, (size_t)R * D) |
             ALLOC(w->dtmp, (size_t)R * D) | ALLOC(w->dg, (size_t)R * 2 * m->DF) | ALLOC(w->da, (size_t)R * m->DF) |
             ALLOC(w->logits, (size_t)B * m->V) | ALLOC(w->tok, (size_t)B * m->max_len) | ALLOC(w->ntok, B) | ALLOC(w->done, B);
+    /* The decoder's per-token jobs are too small to pay for a barrier across clusters: run them (and the
+     * subsampling chunks) on at most 6 threads, which is where t=6 was measured to be fastest on Apple Silicon. */
+    if (!fail && w->nt > 6) w->spool = tstt_pool_new(6);
     return fail ? -1 : 0;
 }
 
@@ -556,6 +561,8 @@ static void dw2d_rows(void *a, int i0, int i1) {
 static void subsample(actx_t *c, const float *mel, int T, float *x) {
     const struct aed_model *m = c->m;
     const tstt_kernels *k = c->mm->k;
+    tstt_pool *pool0 = c->st->ctx.pool;
+    if (c->w->spool) c->st->ctx.pool = c->w->spool;
     tstt_pool *pool = c->st->ctx.pool;
     const int C = m->C, F1 = (NMEL - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
     const int T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T3 = (T2 - 1) / 2 + 1, CH = SUB_CH;
@@ -580,6 +587,7 @@ static void subsample(actx_t *c, const float *mel, int T, float *x) {
         k->silu(p3, nt * F3 * C);
         gemm(c, &m->sub_out.w, m->sub_out.b, p3, nt, x + (size_t)t0 * m->d);
     }
+    c->st->ctx.pool = pool0;
 }
 
 /* ------------------------------------------------------------------ encoder */
@@ -1085,7 +1093,10 @@ int tstt_aed_transcribe(const tstt_model *mm, tstt_state *st, const float *audio
         const int nb = ns - g < B ? ns - g : B;
         for (int b = 0; b < nb && !st->err; b++) encode_chunk(&c, audio + sp[g + b], sp[g + b + 1] - sp[g + b], &c.w->xc[b]);
         if (st->err) break;
+        tstt_pool *mp = st->ctx.pool;
+        if (c.w->spool) st->ctx.pool = c.w->spool;
         decode_group(&c, nb, lang, st->aed_clean);
+        st->ctx.pool = mp;
         for (int b = 0; b < nb; b++) {
             const size_t before = n;
             put_text(m, c.w, b, lang < 0 && cjk == 1 ? "" : sep, out, out_cap, &n);
