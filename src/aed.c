@@ -98,6 +98,7 @@ struct aed_ws {
     tstt_pool *spool; /* small jobs (decoder steps, subsampling): at most 6 threads, NULL when the pool already is */
     /* encoder (one chunk at a time) */
     float *mel, *x, *h, *q, *k, *v, *att, *big, *a, *tmp, *zero, *mscr, *sub;
+    qbuf_t ffq; /* SwiGLU output, quantized for the down GEMM (int8 weights) */
     float *hq, *hk, *hvt;     /* per head set: [T][hdm], [T][hdm], [hdm][Tp] (hdm = max(hd, dhd)) */
     int8_t *hkq, *hvq;
     float *hks, *hvs;
@@ -341,6 +342,7 @@ void tstt_aed_ws_free(tstt_state *st) {
     void *ps[] = {w->mel, w->x, w->h, w->q, w->k, w->v, w->att, w->big, w->a, w->tmp, w->zero, w->mscr, w->sub, w->hq,
                   w->hk, w->hvt, w->hkq, w->hvq, w->hks, w->hvs, w->hkws, w->hvws, w->sk, w->sv, w->dx, w->dh, w->dqkv, w->datt, w->dtmp,
                   w->dg, w->da, w->logits, w->tok, w->ntok, w->done};
+    tstt_qbuf_free(&w->ffq);
     for (size_t i = 0; i < sizeof ps / sizeof ps[0]; i++) free(ps[i]);
     for (int i = 0; w->ts && i < w->nt; i++) {
         free(w->ts[i].S); free(w->ts[i].A); free(w->ts[i].O); free(w->ts[i].xq); free(w->ts[i].xs);
@@ -402,6 +404,9 @@ static int ws_get(const tstt_model *mm, tstt_state *st, int B) {
     fail |= ALLOC(w->dx, (size_t)R * D) | ALLOC(w->dh, (size_t)R * D) | ALLOC(w->dqkv, (size_t)R * QKV) | ALLOC(w->datt, (size_t)R * D) |
             ALLOC(w->dtmp, (size_t)R * D) | ALLOC(w->dg, (size_t)R * 2 * m->DF) | ALLOC(w->da, (size_t)R * m->DF) |
             ALLOC(w->logits, (size_t)B * m->V) | ALLOC(w->tok, (size_t)B * m->max_len) | ALLOC(w->ntok, B) | ALLOC(w->done, B);
+    const int fM = T > R ? T : R, fK = m->ff > m->DF ? m->ff : m->DF;
+    if (!fail && tstt_qbuf_reserve(&w->ffq, fM, fK)) fail = 1;
+    w->bytes += w->ffq.cap + sizeof(float) * (size_t)(w->ffq.cap / 16 + 1);
     /* The decoder's per-token jobs are too small to pay for a barrier across clusters: run them (and the
      * subsampling chunks) on at most 6 threads, which is where t=6 was measured to be fastest on Apple Silicon. */
     if (!fail && w->nt > 6) w->spool = tstt_pool_new(6);
@@ -487,14 +492,33 @@ static void swiglu_rows(void *p, int i0, int i1) {
         for (int i = 0; i < j->F; i++) a[i] = g[i] * g[j->F + i];
     }
 }
+/* SwiGLU, quantized in the same pass: g[t][j] = silu(g[t][j]) * g[t][F + j] in place, then the row is quantized into
+ * the qbuf the next GEMM reads (so the M x F float activation is never written out and read again). */
+typedef struct { const tstt_kernels *k; float *g; int8_t *q; float *s; int F, u8; } swqjob_t;
+static void swiglu_quant_rows(void *p, int i0, int i1) {
+    const swqjob_t *j = (const swqjob_t *)p;
+    for (int t = i0; t < i1; t++) {
+        float *g = j->g + (size_t)t * 2 * j->F;
+        j->k->silu(g, j->F);
+        for (int i = 0; i < j->F; i++) g[i] *= g[j->F + i];
+        (j->u8 ? j->k->quantize_rows_u8 : j->k->quantize_rows)(g, 1, j->F, j->q + (size_t)t * j->F, j->s + t);
+    }
+}
 /* x += down(swiglu(gu h)) */
 static void swiglu_ffn(actx_t *c, const mat_t *gu, const float *gub, const mat_t *down, const float *db, const float *h, int M,
                        float *G, float *A, float *tmp, float *x) {
     const int F = down->K;
     gemm(c, gu, gub, h, M, G);
-    swjob_t j = {c->mm->k, G, A, F};
-    tstt_parallel_for(c->st->ctx.pool, M, 1, 2, swiglu_rows, &j);
-    gemm_add(c, down, db, A, M, tmp, x);
+    if (!tstt_gemm_q8(down)) { /* f16 / f32 weights: the activation stays float */
+        swjob_t j = {c->mm->k, G, A, F};
+        tstt_parallel_for(c->st->ctx.pool, M, 1, 2, swiglu_rows, &j);
+        gemm_add(c, down, db, A, M, tmp, x);
+        return;
+    }
+    const int u8 = tstt_gemm_u8(&c->st->ctx, down);
+    swqjob_t q = {c->mm->k, G, c->w->ffq.xq, c->w->ffq.xs, F, u8};
+    tstt_parallel_for(c->st->ctx.pool, M, 1, 2, swiglu_quant_rows, &q);
+    if (tstt_gemm_ex(&c->st->ctx, down, db, NULL, &c->w->ffq, M, tmp, x)) c->st->err = 1;
 }
 
 /* Y[M][N] = X W^T for a per-head operand W (int8 per row, or f32), on the calling thread */
