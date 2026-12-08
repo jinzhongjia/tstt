@@ -80,13 +80,23 @@ static inline float pre(const float *x, int L, int j) {
     return j == 0 ? x[0] : x[j] - 0.97f * x[j - 1];
 }
 
-/* Log-mel of frames [t0, t1) into mel [T][80] (rows t0..t1-1), before normalization. Frames are independent, so
- * the caller may compute ranges in parallel. scr: TSTT_MEL_SCRATCH_FLOATS floats (keeps C stack < 512 B for MCUs). */
-void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel, float *scr) {
+/* zero-padded variant (torch.stft pad_mode="constant", as the Hugging Face Cohere ASR feature extractor): the
+ * pre-emphasized signal is 0 outside [0, L) */
+static inline float pre0(const float *x, int L, int j) {
+    if (j < 0 || j >= L) return 0.f;
+    return j == 0 ? x[0] : x[j] - 0.97f * x[j - 1];
+}
+
+/* Log-mel of frames [t0, t1) into mel [T][nmel] (rows t0..t1-1), before normalization. Frames are independent, so
+ * the caller may compute ranges in parallel. scr: TSTT_MEL_SCRATCH_FLOATS floats (keeps C stack small for MCUs).
+ * zero_pad: zero padding at the signal edges instead of NeMo's reflection. */
+void tstt_mel_range_ex(const float *window, const float *fb, int nmel, int zero_pad, const float *audio, int L, int t0,
+                       int t1, float *mel, float *scr) {
     const int pad = NFFT / 2;
     float *fr = scr, *pw = fr + NFFT, *re = pw + NBIN, *im = re + NC;
-    uint16_t lo[NMEL], hi[NMEL]; /* non-zero range of each mel filter (320 bytes on stack) */
-    for (int m = 0; m < NMEL; m++) {
+    uint16_t lo[TSTT_MAX_MEL], hi[TSTT_MAX_MEL]; /* non-zero range of each mel filter */
+    if (nmel > TSTT_MAX_MEL) nmel = TSTT_MAX_MEL;
+    for (int m = 0; m < nmel; m++) {
         lo[m] = NBIN, hi[m] = 0;
         for (int k = 0; k < NBIN; k++)
             if (fb[m * NBIN + k] != 0.f) { lo[m] = (uint16_t)(k < lo[m] ? k : lo[m]); hi[m] = (uint16_t)(k + 1); }
@@ -97,16 +107,21 @@ void tstt_mel_range_s(const float *window, const float *fb, const float *audio, 
         memset(fr, 0, sizeof(float) * NFFT);
         if (j0 >= 1 && j0 + WIN <= L)
             for (int n = 0; n < WIN; n++) fr[woff + n] = (audio[j0 + n] - 0.97f * audio[j0 + n - 1]) * window[n];
+        else if (zero_pad)
+            for (int n = 0; n < WIN; n++) fr[woff + n] = pre0(audio, L, j0 + n) * window[n];
         else
             for (int n = 0; n < WIN; n++) fr[woff + n] = pre(audio, L, j0 + n) * window[n];
         power512(fr, pw, re, im);
-        for (int m = 0; m < NMEL; m++) {
+        for (int m = 0; m < nmel; m++) {
             const float *w = fb + m * NBIN;
             float acc = 0.f;
             for (int k = lo[m]; k < hi[m]; k++) acc += w[k] * pw[k];
-            mel[(size_t)t * NMEL + m] = logf(acc + 5.9604644775390625e-08f); /* 2^-24 */
+            mel[(size_t)t * nmel + m] = logf(acc + 5.9604644775390625e-08f); /* 2^-24 */
         }
     }
+}
+void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel, float *scr) {
+    tstt_mel_range_ex(window, fb, NMEL, 0, audio, L, t0, t1, mel, scr);
 }
 void tstt_mel_range(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel) {
     float scr[TSTT_MEL_SCRATCH_FLOATS];
@@ -114,25 +129,27 @@ void tstt_mel_range(const float *window, const float *fb, const float *audio, in
 }
 
 /* per-feature mean/std normalization over the T frames, in place */
-void tstt_mel_normalize(float *mel, int T) {
-    for (int m = 0; m < NMEL; m++) {
+void tstt_mel_normalize_n(float *mel, int T, int NM) {
+    for (int m = 0; m < NM; m++) {
 #ifdef TSTT_FLOAT_ONLY
         float mean = 0.f, var = 0.f;
-        for (int t = 0; t < T; t++) mean += mel[(size_t)t * NMEL + m];
+        for (int t = 0; t < T; t++) mean += mel[(size_t)t * NM + m];
         mean /= (float)T;
-        for (int t = 0; t < T; t++) { float d = mel[(size_t)t * NMEL + m] - mean; var += d * d; }
+        for (int t = 0; t < T; t++) { float d = mel[(size_t)t * NM + m] - mean; var += d * d; }
         float sd = sqrtf(var / (float)(T > 1 ? T - 1 : 1)) + 1e-5f;
-        for (int t = 0; t < T; t++) mel[(size_t)t * NMEL + m] = (mel[(size_t)t * NMEL + m] - mean) / sd;
+        for (int t = 0; t < T; t++) mel[(size_t)t * NM + m] = (mel[(size_t)t * NM + m] - mean) / sd;
 #else
         double mean = 0, var = 0;
-        for (int t = 0; t < T; t++) mean += mel[(size_t)t * NMEL + m];
+        for (int t = 0; t < T; t++) mean += mel[(size_t)t * NM + m];
         mean /= T;
-        for (int t = 0; t < T; t++) var += (mel[(size_t)t * NMEL + m] - mean) * (mel[(size_t)t * NMEL + m] - mean);
+        for (int t = 0; t < T; t++) var += (mel[(size_t)t * NM + m] - mean) * (mel[(size_t)t * NM + m] - mean);
         float sd = (float)sqrt(var / (T > 1 ? T - 1 : 1)) + 1e-5f;
-        for (int t = 0; t < T; t++) mel[(size_t)t * NMEL + m] = (float)((mel[(size_t)t * NMEL + m] - mean) / sd);
+        for (int t = 0; t < T; t++) mel[(size_t)t * NM + m] = (float)((mel[(size_t)t * NM + m] - mean) / sd);
 #endif
     }
 }
+
+void tstt_mel_normalize(float *mel, int T) { tstt_mel_normalize_n(mel, T, NMEL); }
 
 /* audio: L samples in [-1,1]. Writes tstt_mel_frames(L) frames into mel [T][80] (caller-allocated). Returns T. */
 int tstt_mel(const float *window, const float *fb, const float *audio, int L, float *mel) {

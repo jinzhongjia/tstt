@@ -160,6 +160,12 @@ void tstt_mel_range(const float *window, const float *fb, const float *audio, in
 /* Same as tstt_mel_range, using caller-provided scratch (TSTT_MEL_SCRATCH_FLOATS floats) to keep C stack < 512 B. */
 void tstt_mel_range_s(const float *window, const float *fb, const float *audio, int L, int t0, int t1, float *mel, float *scr);
 void tstt_mel_normalize(float *mel, int T);
+/* generalized: nmel mel bins (<= TSTT_MAX_MEL), zero_pad: zero signal padding (torch.stft pad_mode "constant") instead of
+ * NeMo's reflection */
+#define TSTT_MAX_MEL 128
+void tstt_mel_range_ex(const float *window, const float *fb, int nmel, int zero_pad, const float *audio, int L, int t0,
+                       int t1, float *mel, float *scr);
+void tstt_mel_normalize_n(float *mel, int T, int nmel);
 void tstt_frontend_init(void);
 
 #endif
