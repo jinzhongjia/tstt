@@ -41,7 +41,10 @@ void tstt_pool_run(tstt_pool *p, int ntasks, void (*fn)(void *, int, int), void 
 #define SC_ADD(p, v) __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST)
 #define SC_LD(p) __atomic_load_n(p, __ATOMIC_SEQ_CST)
 #ifndef SPIN
-#define SPIN 20000 /* polls before a worker sleeps (roughly 50-200 us) */
+#define SPIN 200000 /* polls before a worker sleeps: ~0.6 ms of spinning. Workers that fall asleep between two
+                     * back-to-back jobs cost 30-60 us of wake-up latency each barrier (measured at 8-16 threads on
+                     * Apple Silicon), which dominated small GEMMs; 200k keeps them awake across a burst of jobs
+                     * and still lets an idle model sleep (no CPU burned) after it. */
 #endif
 #define LINE 64
 

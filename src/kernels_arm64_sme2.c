@@ -360,6 +360,10 @@ __arm_locally_streaming __arm_new("za") static void gemm_f16_sme2_core(
 void tstt_gemm_f16_sme2(const mat_t *W, const float *bias, const uint16_t *Xh, int M, float *Y, int n0, int n1) {
     if (M <= 0 || n0 >= n1) return;
     const int K = W->K;
+    /* No M-based fallback to the NEON f16 GEMM (unlike int8, where sdot and SME2 are bit-identical): the NEON
+     * kernel accumulates in f16 within 128-element blocks while FMOPA accumulates into f32, so the two differ in
+     * the last ulps and a M-dependent switch would break the "same rows for any M / thread split" invariant that
+     * tests/test_kernels.c enforces. */
     if (!cpu_has_sme_f16() || (K & 1) || K < 8) { /* no f16 matrix unit: the NEON f16 GEMM */
         tstt_gemm_f16_neon(W, bias, Xh, M, Y, n0, n1);
         return;
