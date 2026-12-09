@@ -109,7 +109,7 @@ python3 tools/convert_cohere.py models/cohere-nano models/cohere-nano.q8.tstt --
 build/tstt -m models/cohere-nano.q8.tstt -t 6 --lang en recording.wav     # --lang: default detect; --clean
 ```
 
-The converter needs `numpy`, `torch`, `safetensors` and `transformers` (for the mel filter bank). `--quant` is
+The converter needs `numpy`, `torch` and `safetensors`. `--quant` is
 `f32`, `f16`, `q8` (recommended) or `q4` (experimental: RTN int4, group 32, 258 MB for Nano, noticeably less accurate on
 Chinese / Japanese / Korean in a small test; `--q8-decoder` keeps the decoder in int8);
 `--keep-f32` / `--keep-f16` take regular expressions of tensor names to leave out of the quantization.

@@ -71,9 +71,36 @@ def put(name, a, kind=None):
     T[name] = (np.ascontiguousarray(a, dtype=np.float32), kind)
 
 # ------------------------------------------------------------------ front end (as the HF feature extractor computes it)
-from transformers.audio_utils import mel_filter_bank
-fb = mel_filter_bank(num_frequency_bins=257, num_mel_filters=128, min_frequency=0.0, max_frequency=8000.0,
-                     sampling_rate=16000, norm="slaney", mel_scale="slaney", dtype=np.float32).T  # (128, 257)
+def mel_filter_bank(num_frequency_bins, num_mel_filters, min_frequency, max_frequency, sampling_rate,
+                    norm="slaney", mel_scale="slaney"):
+    """Slaney mel scale and norm, triangular filters on the FFT bin frequencies: the same values as
+    transformers.audio_utils.mel_filter_bank (checked in the tests), without depending on transformers."""
+    def hz_to_mel(f):
+        f_sp, mels = 200.0 / 3, f / (200.0 / 3)
+        min_log_hz, logstep = 1000.0, math.log(6.4) / 27.0
+        if f >= min_log_hz:
+            mels = min_log_hz / f_sp + math.log(f / min_log_hz) / logstep
+        return mels
+
+    def mel_to_hz(m):
+        f_sp, freqs = 200.0 / 3, m * (200.0 / 3)
+        min_log_hz, logstep = 1000.0, math.log(6.4) / 27.0
+        if m >= min_log_hz / f_sp:
+            freqs = min_log_hz * math.exp(logstep * (m - min_log_hz / f_sp))
+        return freqs
+
+    mel_freqs = np.array([mel_to_hz(m) for m in np.linspace(hz_to_mel(min_frequency), hz_to_mel(max_frequency),
+                                                           num_mel_filters + 2)], dtype=np.float64)
+    fft_freqs = np.linspace(0, sampling_rate // 2, num_frequency_bins, dtype=np.float64)
+    fdiff = np.diff(mel_freqs)
+    ramps = mel_freqs[:, None] - fft_freqs[None, :]
+    lower, upper = -ramps[:-2] / fdiff[:-1, None], ramps[2:] / fdiff[1:, None]
+    weights = np.maximum(0.0, np.minimum(lower, upper)).astype(np.float32)
+    if norm == "slaney":  # as in transformers: the triangles are cast to dtype first, then normalized in place
+        weights *= np.expand_dims(2.0 / (mel_freqs[2:] - mel_freqs[:-2]), 1)
+    return weights
+
+fb = mel_filter_bank(257, 128, 0.0, 8000.0, 16000)  # (128, 257)
 put("fe.window", torch.hann_window(400, periodic=False, dtype=torch.float32).numpy())
 put("fe.fb", fb)
 

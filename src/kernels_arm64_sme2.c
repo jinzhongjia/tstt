@@ -236,7 +236,7 @@ void tstt_gemm_q8p_sme2(const mat_t *W, const float *bias, const int8_t *Xp, con
 
 void tstt_gemm_q8_sme2(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0,
                        int n1) {
-    if (W->G != W->K || M < 8 || (n1 - n0) < 8) {
+    if (W->G != W->K || M <= 16 || (n1 - n0) < 8) { /* below ~17 rows the packed-W overhead is not paid back by smopa (measured) */
         tstt_gemm_q8_sdot(W, bias, X, xs, M, Y, n0, n1);
         return;
     }

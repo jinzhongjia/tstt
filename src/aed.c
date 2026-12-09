@@ -97,7 +97,9 @@ struct aed_ws {
     size_t bytes;   /* allocated, without the self-attention cache */
     tstt_pool *spool; /* small jobs (decoder steps, subsampling): at most 6 threads, NULL when the pool already is */
     /* encoder (one chunk at a time) */
-    float *mel, *x, *h, *q, *k, *v, *att, *big, *a, *tmp, *zero, *mscr, *sub;
+    float *arena; /* one block for the subsampling and encoder scratch (their lifetimes do not overlap) */
+    size_t arena_cap;
+    float *mel, *x, *h, *q, *k, *v, *att, *big, *tmp, *zero, *mscr, *sub;
     qbuf_t ffq; /* SwiGLU output, quantized for the down GEMM (int8 weights) */
     float *hq, *hk, *hvt;     /* per head set: [T][hdm], [T][hdm], [hdm][Tp] (hdm = max(hd, dhd)) */
     int8_t *hkq, *hvq;
@@ -339,8 +341,7 @@ void tstt_aed_ws_free(tstt_state *st) {
     struct aed_ws *w = st ? st->aed : NULL;
     if (!w) return;
     tstt_pool_free(w->spool);
-    void *ps[] = {w->mel, w->x, w->h, w->q, w->k, w->v, w->att, w->big, w->a, w->tmp, w->zero, w->mscr, w->sub, w->hq,
-                  w->hk, w->hvt, w->hkq, w->hvq, w->hks, w->hvs, w->hkws, w->hvws, w->sk, w->sv, w->dx, w->dh, w->dqkv, w->datt, w->dtmp,
+    void *ps[] = {w->mel, w->x, w->h, w->zero, w->mscr, w->arena, w->sk, w->sv, w->dx, w->dh, w->dqkv, w->datt, w->dtmp,
                   w->dg, w->da, w->logits, w->tok, w->ntok, w->done};
     tstt_qbuf_free(&w->ffq);
     for (size_t i = 0; i < sizeof ps / sizeof ps[0]; i++) free(ps[i]);
@@ -373,18 +374,46 @@ static int ws_get(const tstt_model *mm, tstt_state *st, int B) {
     size_t wide = (size_t)2 * m->ff;
     if ((size_t)2 * d > wide) wide = (size_t)2 * d;
     if ((size_t)2 * D > wide) wide = (size_t)2 * D;
-    const size_t subsz = (size_t)(4 * SUB_CH + 3) * F1 * C + (size_t)2 * (2 * SUB_CH + 1) * F2 * C + (size_t)2 * SUB_CH * F3 * C;
+    /* Subsampling carries these a1/d2/p2/d3/p3 buffers; rows of an earlier stage are recomputed at chunk borders, so
+     * each buffer is dead once the next stage has read it: p2 reuses a1, p3 reuses d2 (measured 26.3 -> 21.3 MiB). */
+    const size_t subsz = (size_t)(4 * SUB_CH + 3) * F1 * C + (size_t)(2 * SUB_CH + 1) * F2 * C + (size_t)SUB_CH * F3 * C;
     w->nhb = w->nt > 1 ? (m->H > m->DH ? m->H : m->DH) : 1;
     const int nh = w->nhb, nt = w->nt;
-    int fail = ALLOC(w->mel, (size_t)Tm * NMEL) | ALLOC(w->x, (size_t)T * d) | ALLOC(w->h, (size_t)T * d) |
-               ALLOC(w->q, (size_t)T * (d > D ? d : D)) | ALLOC(w->k, (size_t)T * d) | ALLOC(w->v, (size_t)T * d) |
-               ALLOC(w->att, (size_t)T * d) | ALLOC(w->big, (size_t)T * wide) | ALLOC(w->a, (size_t)T * m->ff) |
-               ALLOC(w->tmp, (size_t)T * d) | ALLOC(w->zero, Tp) | ALLOC(w->mscr, (size_t)nt * TSTT_MEL_SCRATCH_FLOATS) |
-               ALLOC(w->sub, subsz) | ALLOC(w->hq, (size_t)nh * T * hdm) | ALLOC(w->hk, (size_t)nh * T * hdm) |
-               ALLOC(w->hvt, (size_t)nh * hdm * Tp) | ALLOC(w->hkq, (size_t)nh * T * hdm) | ALLOC(w->hvq, (size_t)nh * hdm * Tp) |
-               ALLOC(w->hks, (size_t)nh * T) | ALLOC(w->hvs, (size_t)nh * hdm) | ALLOC(w->hkws, (size_t)nh * T) |
-               ALLOC(w->hvws, (size_t)nh * hdm) | ALLOC(w->ts, nt) | ALLOC(w->xc, B);
+    /* Encoder scratch. subsample() runs at the start of a chunk and the encoder after it, never at the same time,
+     * so the subsampling buffers and these share one arena, sized for the larger of the two. */
+    const size_t enc_f = (size_t)T * wide + (size_t)T * (d > D ? d : D) + (size_t)4 * T * d + (size_t)3 * nh * T * hdm +
+                         (size_t)2 * nh * hdm * Tp + (size_t)nh * T + (size_t)nh * hdm;
+    const size_t encsz = sizeof(float) * enc_f + (size_t)nh * T * hdm + (size_t)nh * hdm * Tp +
+                         sizeof(int32_t) * ((size_t)nh * T + (size_t)nh * hdm);
+    const size_t subb = subsz * sizeof(float);
+    w->arena_cap = (subb > encsz ? subb : encsz) / sizeof(float) + 1;
+    int fail = ALLOC(w->arena, w->arena_cap) |
+               ALLOC(w->mel, (size_t)Tm * NMEL) | ALLOC(w->x, (size_t)T * d) | ALLOC(w->h, (size_t)T * d) |
+               ALLOC(w->zero, Tp) | ALLOC(w->mscr, (size_t)nt * TSTT_MEL_SCRATCH_FLOATS) |
+               ALLOC(w->ts, nt) | ALLOC(w->xc, B);
     if (fail) return -1;
+    {
+        unsigned char *p = (unsigned char *)w->arena;
+#define CARVE(field, n) ((field) = (void *)p, p += (size_t)(n) * sizeof *(field))
+        w->sub = (float *)p; /* subsample() carves its own layout inside the same block */
+        p = (unsigned char *)w->arena;
+        CARVE(w->big, (size_t)T * wide);
+        CARVE(w->q, (size_t)T * (d > D ? d : D));
+        CARVE(w->k, (size_t)T * d);
+        CARVE(w->v, (size_t)T * d);
+        CARVE(w->att, (size_t)T * d);
+        CARVE(w->tmp, (size_t)T * d);
+        CARVE(w->hq, (size_t)nh * T * hdm);
+        CARVE(w->hk, (size_t)nh * T * hdm);
+        CARVE(w->hvt, (size_t)nh * hdm * Tp);
+        CARVE(w->hkq, (size_t)nh * T * hdm);
+        CARVE(w->hvq, (size_t)nh * hdm * Tp);
+        CARVE(w->hks, (size_t)nh * T);
+        CARVE(w->hvs, (size_t)nh * hdm);
+        CARVE(w->hkws, (size_t)nh * T);
+        CARVE(w->hvws, (size_t)nh * hdm);
+#undef CARVE
+    }
     const int R = B * MAX_PROMPT, QKV = (m->DH + 2 * m->DKV) * m->dhd, rows = QB > MAX_PROMPT ? QB : MAX_PROMPT;
     const int xw = Tp > hdm ? Tp : hdm;
     for (int i = 0; i < nt && !fail; i++) {
@@ -506,13 +535,13 @@ static void swiglu_quant_rows(void *p, int i0, int i1) {
 }
 /* x += down(swiglu(gu h)) */
 static void swiglu_ffn(actx_t *c, const mat_t *gu, const float *gub, const mat_t *down, const float *db, const float *h, int M,
-                       float *G, float *A, float *tmp, float *x) {
+                       float *G, float *tmp, float *x) {
     const int F = down->K;
     gemm(c, gu, gub, h, M, G);
     if (!tstt_gemm_q8(down)) { /* f16 / f32 weights: the activation stays float */
-        swjob_t j = {c->mm->k, G, A, F};
+        swjob_t j = {c->mm->k, G, G, F}; /* in place: the SwiGLU output is G's first half */
         tstt_parallel_for(c->st->ctx.pool, M, 1, 2, swiglu_rows, &j);
-        gemm_add(c, down, db, A, M, tmp, x);
+        gemm_add(c, down, db, G, M, tmp, x);
         return;
     }
     const int u8 = tstt_gemm_u8(&c->st->ctx, down);
@@ -590,8 +619,8 @@ static void subsample(actx_t *c, const float *mel, int T, float *x) {
     tstt_pool *pool = c->st->ctx.pool;
     const int C = m->C, F1 = (NMEL - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
     const int T1 = (T - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T3 = (T2 - 1) / 2 + 1, CH = SUB_CH;
-    float *a1 = c->w->sub, *d2 = a1 + (size_t)(4 * CH + 3) * F1 * C, *p2 = d2 + (size_t)(2 * CH + 1) * F2 * C;
-    float *d3 = p2 + (size_t)(2 * CH + 1) * F2 * C, *p3 = d3 + (size_t)CH * F3 * C;
+    float *a1 = c->w->sub, *d2 = a1 + (size_t)(4 * CH + 3) * F1 * C, *p2 = a1; /* a1 is dead after dw2 reads it */
+    float *d3 = d2 + (size_t)(2 * CH + 1) * F2 * C, *p3 = d2;                  /* d2 is dead after pw0 reads it */
     unsigned char ok2[2 * SUB_CH + 1], ok3[SUB_CH];
     for (int t0 = 0; t0 < T3 && !c->st->err; t0 += CH) {
         const int nt = T3 - t0 < CH ? T3 - t0 : CH, n2 = 2 * nt + 1, r2 = 2 * t0 - 1, r1 = 2 * r2 - 1;
@@ -780,13 +809,13 @@ static int encode_chunk(actx_t *c, const float *audio, int n, xcache_t *xc) {
     for (int i = 0; i < m->L && !st->err; i++) {
         const aenc_t *l = &m->E[i];
         PB(5); rms(c, w->x, T, d, NULL, w->h); PE(5);
-        PB(2); swiglu_ffn(c, &l->gu[0].w, l->gu[0].b, &l->down[0].w, l->down[0].b, w->h, T, w->big, w->a, w->tmp, w->x); PE(2);
+        PB(2); swiglu_ffn(c, &l->gu[0].w, l->gu[0].b, &l->down[0].w, l->down[0].b, w->h, T, w->big, w->tmp, w->x); PE(2);
         { PB(5); rms(c, w->x, T, d, NULL, w->h); PE(5); }
         PB(3); enc_attention(c, l, T); PE(3);
         { PB(5); rms(c, w->x, T, d, NULL, w->h); PE(5); }
         PB(4); enc_conv(c, l, T); PE(4);
         { PB(5); rms(c, w->x, T, d, NULL, w->h); PE(5); }
-        { PB(2); swiglu_ffn(c, &l->gu[1].w, l->gu[1].b, &l->down[1].w, l->down[1].b, w->h, T, w->big, w->a, w->tmp, w->x); PE(2); }
+        { PB(2); swiglu_ffn(c, &l->gu[1].w, l->gu[1].b, &l->down[1].w, l->down[1].b, w->h, T, w->big, w->tmp, w->x); PE(2); }
 #ifndef TSTT_NO_STDIO
         if (c->mm->dump_dir[0]) {
             char nmb[16];
@@ -961,7 +990,7 @@ static void dec_step(actx_t *c, const int *slot, int nb, const int *tok, int n, 
         PE(9);
         PB(10);
         rms(c, w->dx, R, D, NULL, w->dh);
-        swiglu_ffn(c, &l->gu, NULL, &l->down, NULL, w->dh, R, w->dg, w->da, w->dtmp, w->dx);
+        swiglu_ffn(c, &l->gu, NULL, &l->down, NULL, w->dh, R, w->dg, w->dtmp, w->dx);
         PE(10);
     }
     PB(11);

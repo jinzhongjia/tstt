@@ -139,11 +139,10 @@ static __attribute__((noinline)) void rows_q8_p8(const int8_t *xp0, int K, const
     }
 }
 
-static void tile_q8_1x8_k32(const int8_t *x, int K, const int8_t *w, const float *ws, float xs0, const float *bias, float *y) {
+static void tile_q8_1x4_k32(const int8_t *x, int K, const int8_t *w, const float *ws, float xs0, const float *bias, float *y) {
     const int8_t *w0 = w, *w1 = w0 + K, *w2 = w1 + K, *w3 = w2 + K;
-    const int8_t *w4 = w3 + K, *w5 = w4 + K, *w6 = w5 + K, *w7 = w6 + K;
-    int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
-    int32x4_t b0 = a0, b1 = a0, b2 = a0, b3 = a0, b4 = a0, b5 = a0, b6 = a0, b7 = a0;
+    int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+    int32x4_t b0 = a0, b1 = a0, b2 = a0, b3 = a0;
     int k = 0;
     for (; k + 32 <= K; k += 32) {
         const int8x16_t x0 = vld1q_s8(x + k), x1 = vld1q_s8(x + k + 16);
@@ -151,22 +150,14 @@ static void tile_q8_1x8_k32(const int8_t *x, int K, const int8_t *w, const float
         a1 = vdotq_s32(a1, x0, vld1q_s8(w1 + k)); b1 = vdotq_s32(b1, x1, vld1q_s8(w1 + k + 16));
         a2 = vdotq_s32(a2, x0, vld1q_s8(w2 + k)); b2 = vdotq_s32(b2, x1, vld1q_s8(w2 + k + 16));
         a3 = vdotq_s32(a3, x0, vld1q_s8(w3 + k)); b3 = vdotq_s32(b3, x1, vld1q_s8(w3 + k + 16));
-        a4 = vdotq_s32(a4, x0, vld1q_s8(w4 + k)); b4 = vdotq_s32(b4, x1, vld1q_s8(w4 + k + 16));
-        a5 = vdotq_s32(a5, x0, vld1q_s8(w5 + k)); b5 = vdotq_s32(b5, x1, vld1q_s8(w5 + k + 16));
-        a6 = vdotq_s32(a6, x0, vld1q_s8(w6 + k)); b6 = vdotq_s32(b6, x1, vld1q_s8(w6 + k + 16));
-        a7 = vdotq_s32(a7, x0, vld1q_s8(w7 + k)); b7 = vdotq_s32(b7, x1, vld1q_s8(w7 + k + 16));
     }
     if (k < K) {
         const int8x16_t x0 = vld1q_s8(x + k);
         a0 = vdotq_s32(a0, x0, vld1q_s8(w0 + k)); a1 = vdotq_s32(a1, x0, vld1q_s8(w1 + k));
         a2 = vdotq_s32(a2, x0, vld1q_s8(w2 + k)); a3 = vdotq_s32(a3, x0, vld1q_s8(w3 + k));
-        a4 = vdotq_s32(a4, x0, vld1q_s8(w4 + k)); a5 = vdotq_s32(a5, x0, vld1q_s8(w5 + k));
-        a6 = vdotq_s32(a6, x0, vld1q_s8(w6 + k)); a7 = vdotq_s32(a7, x0, vld1q_s8(w7 + k));
     }
     a0 = vaddq_s32(a0, b0); a1 = vaddq_s32(a1, b1); a2 = vaddq_s32(a2, b2); a3 = vaddq_s32(a3, b3);
-    a4 = vaddq_s32(a4, b4); a5 = vaddq_s32(a5, b5); a6 = vaddq_s32(a6, b6); a7 = vaddq_s32(a7, b7);
     neon_epilogue_4(a0, a1, a2, a3, vld1q_f32(ws), bias ? vld1q_f32(bias) : vdupq_n_f32(0.f), xs0, y);
-    neon_epilogue_4(a4, a5, a6, a7, vld1q_f32(ws + 4), bias ? vld1q_f32(bias + 4) : vdupq_n_f32(0.f), xs0, y + 4);
 }
 
 SDOT_AI void tile_q8_sdot(const int8_t *x, int K, const int8_t *w, const float *ws, const float *xs, const float *bias,
@@ -292,10 +283,8 @@ void tstt_gemm_q8_sdot(const mat_t *W, const float *bias, const int8_t *X, const
         const int8_t *x = X + (size_t)m * K;
         float *y = Y + (size_t)m * N;
         int n = n0;
-        for (; n + 8 <= n1; n += 8)
-            tile_q8_1x8_k32(x, K, W->q + (size_t)n * K, W->s + n, xs[m], bias ? bias + n : NULL, y + n);
         for (; n + 4 <= n1; n += 4)
-            tile_q8_sdot(x, K, W->q + (size_t)n * K, W->s + n, xs + m, bias ? bias + n : NULL, y + n, N, 1, 4);
+            tile_q8_1x4_k32(x, K, W->q + (size_t)n * K, W->s + n, xs[m], bias ? bias + n : NULL, y + n);
         for (; n < n1; n++)
             y[n] = TSTT_FMAF(dot_q_sdot(x, W->q + (size_t)n * K, W->s + n, K, K), xs[m], bias ? bias[n] : 0.f);
         return;

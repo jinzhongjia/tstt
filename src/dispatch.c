@@ -313,7 +313,8 @@ static int pack_x(tstt_ctx *c, const int8_t *Xq, int M, int K) {
     return 0;
 }
 static int use_q8p(const tstt_kernels *k, const mat_t *W, int M) {
-    return k->gemm_q8p && k->pack_q8 && W->G == W->K && M >= 8 && W->N >= 8;
+    /* M <= 16: the SME2 GEMM itself falls back to sdot (see tstt_gemm_q8_sme2), so packing X would be wasted. */
+    return k->gemm_q8p && k->pack_q8 && W->G == W->K && M > 16 && W->N >= 8;
 }
 
 /* Activations for W: quantized (int8 weights, into c->qb unless pre-quantized `xq` is given) or converted to f16. */
