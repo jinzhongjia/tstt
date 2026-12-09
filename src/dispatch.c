@@ -25,6 +25,7 @@ extern const tstt_kernels tstt_kernels_neon, tstt_kernels_dotprod, tstt_kernels_
 #ifdef TSTT_HAVE_SME2
 extern const tstt_kernels tstt_kernels_sme2;
 extern int tstt_sme2_svlb(void);
+extern int tstt_sme2_small(int M, int K, int N);
 #endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -313,7 +314,10 @@ static int pack_x(tstt_ctx *c, const int8_t *Xq, int M, int K) {
     return 0;
 }
 static int use_q8p(const tstt_kernels *k, const mat_t *W, int M) {
-    /* M <= 16: the SME2 GEMM itself falls back to sdot (see tstt_gemm_q8_sme2), so packing X would be wasted. */
+#ifdef TSTT_HAVE_SME2
+    /* A GEMM small enough to run sdot inside tstt_gemm_q8_sme2 gains nothing from packing X. */
+    if (k->pack_q8 && tstt_sme2_small(M, W->K, W->N)) return 0;
+#endif
     return k->gemm_q8p && k->pack_q8 && W->G == W->K && M > 16 && W->N >= 8;
 }
 

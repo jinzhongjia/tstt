@@ -234,9 +234,14 @@ void tstt_gemm_q8p_sme2(const mat_t *W, const float *bias, const int8_t *Xp, con
     if (wp != wstack) free(wp);
 }
 
+/* Below this many MACs the packed-W overhead outweighs what smopa gains from it: measured on the attention
+ * shapes (M=32, K=64..560: sdot 2.6x faster) while the model shapes at M=32 (>= 4M MACs per task) want SME2. */
+#define SME2_MIN_MACS ((int64_t)1 << 23)
+int tstt_sme2_small(int M, int K, int N) { return M <= 16 || (M <= 32 && (int64_t)M * K * N < SME2_MIN_MACS); }
+
 void tstt_gemm_q8_sme2(const mat_t *W, const float *bias, const int8_t *X, const float *xs, int M, float *Y, int n0,
                        int n1) {
-    if (W->G != W->K || M <= 16 || (n1 - n0) < 8) { /* below ~17 rows the packed-W overhead is not paid back by smopa (measured) */
+    if (W->G != W->K || (n1 - n0) < 8 || tstt_sme2_small(M, W->K, n1 - n0)) {
         tstt_gemm_q8_sdot(W, bias, X, xs, M, Y, n0, n1);
         return;
     }

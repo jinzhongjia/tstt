@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
 #endif
     static const int small_shapes[][2] = {{704, 176}, {176, 704}, {176, 1584}, {1025, 176}};
     static const int large_shapes[][2] = {{2048, 512}, {512, 2048}, {512, 512}, {1024, 512}, {256, 256}, {512, 2560}, {1025, 512}};
-    static const int small_Ms[] = {1, 2, 3, 4, 5, 6, 8, 16, 64, 160}, large_Ms[] = {1, 4, 16, 64, 160, 400};
+    static const int small_Ms[] = {1, 2, 3, 4, 5, 6, 8, 16, 32, 64, 160}, large_Ms[] = {1, 4, 16, 32, 64, 160, 400};
     /* -a: the int8 attention GEMMs of the 110M model per (head, block of 32 queries): S = (q+u) K^T [T x 64],
      * B = (q+v) P^T [T+31 x 64], O = A V [64 x Tp], for T = 200 (16 s) and 560 (45 s) */
     static const int att_shapes[][2] = {{200, 64}, {231, 64}, {64, 208}, {560, 64}, {591, 64}, {64, 560}};
