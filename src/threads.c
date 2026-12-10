@@ -9,6 +9,12 @@
  *
  * Workers spin for a short while after each job (the forward pass issues jobs every few microseconds), then sleep
  * on a condition variable, so an idle loaded model costs no CPU. */
+#if !defined(_POSIX_C_SOURCE) && (defined(__unix__) || defined(__APPLE__))
+#define _POSIX_C_SOURCE 200809L /* clock_gettime */
+#endif
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1 /* keep the pthread QoS API visible when POSIX feature macros are set */
+#endif
 #include <stdlib.h>
 #include "internal.h"
 
@@ -24,6 +30,7 @@ void tstt_pool_run(tstt_pool *p, int ntasks, void (*fn)(void *, int, int), void 
 }
 #else
 #include <pthread.h>
+#include <time.h>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
@@ -40,11 +47,15 @@ void tstt_pool_run(tstt_pool *p, int ntasks, void (*fn)(void *, int, int), void 
 #define ADD(p, v) __atomic_fetch_add(p, v, __ATOMIC_ACQ_REL)
 #define SC_ADD(p, v) __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST)
 #define SC_LD(p) __atomic_load_n(p, __ATOMIC_SEQ_CST)
-#ifndef SPIN
-#define SPIN 200000 /* polls before a worker sleeps: ~0.6 ms of spinning. Workers that fall asleep between two
-                     * back-to-back jobs cost 30-60 us of wake-up latency each barrier (measured at 8-16 threads on
-                     * Apple Silicon), which dominated small GEMMs; 200k keeps them awake across a burst of jobs
-                     * and still lets an idle model sleep (no CPU burned) after it. */
+#ifndef TSTT_SPIN_NS
+#define TSTT_SPIN_NS 2000000 /* ns a worker spins for the next job before sleeping on the condition variable.
+                              * A duration, not a poll count: 200k yields are ~0.6 ms on Apple Silicon but
+                              * ~9 ms of pause at 3 GHz on x86 (tens of ms at idle clocks on hybrid E/LPE
+                              * cores), so a count would mean a different spin on every CPU. Workers that
+                              * fall asleep between two back-to-back jobs cost 30-60 us of wake-up latency
+                              * each barrier (measured at 8-16 threads on Apple Silicon), which dominated
+                              * small GEMMs; spinning keeps them awake across a burst of jobs and still lets
+                              * an idle model sleep (no CPU burned) after it. */
 #endif
 #define LINE 64
 
@@ -87,7 +98,21 @@ static void *worker(void *a) {
     int seen = 0;
     for (;;) {
         int g = LD(&p->gen);
-        for (int i = 0; g == seen && i < SPIN; i++) { CPU_RELAX(); g = LD(&p->gen); }
+        if (g == seen) { /* spin up to TSTT_SPIN_NS for the next job, checking the clock every 1024 polls */
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const int64_t deadline = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + TSTT_SPIN_NS;
+            int i = 0;
+            while (g == seen) {
+                CPU_RELAX();
+                g = LD(&p->gen);
+                if (++i >= 1024) {
+                    i = 0;
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    if ((int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec >= deadline) break;
+                }
+            }
+        }
         if (g == seen) {
             /* Going to sleep. sleeping++ then re-check gen, both sequentially consistent; the caller does gen++ then
              * reads sleeping. One of the two sees the other: either this worker sees the new job, or the caller sees
