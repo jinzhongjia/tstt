@@ -12,6 +12,9 @@
  * kernel table. Off by default so the default build has no dependency at all. */
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include "internal.h"
 #include "tstt.h"
 
@@ -157,12 +160,29 @@ void tstt_qbuf_free(qbuf_t *qb) {
 }
 
 void tstt_row_sums(const int8_t *q, int N, int K, int32_t *out) {
+#if defined(__SSE2__)
+    /* SSE2 psadbw: sum the 16 unsigned bytes of a block, then subtract the 128-per-byte offset. */
+    for (int n = 0; n < N; n++) {
+        const int8_t *r = q + (size_t)n * K;
+        __m128i acc = _mm_setzero_si128();
+        const __m128i flip = _mm_set1_epi8((char)0x80); /* int8 -> uint8 = int8 + 128 */
+        int k = 0;
+        for (; k + 16 <= K; k += 16)
+            acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_xor_si128(_mm_loadu_si128((const __m128i *)(r + k)), flip),
+                                                 _mm_setzero_si128()));
+        uint64_t s = (uint64_t)_mm_cvtsi128_si64(acc) + (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(acc, acc));
+        int32_t t = (int32_t)s - 128 * k;
+        for (; k < K; k++) t += r[k];
+        out[n] = t;
+    }
+#else
     for (int n = 0; n < N; n++) {
         const int8_t *r = q + (size_t)n * K;
         int32_t s = 0;
         for (int k = 0; k < K; k++) s += r[k];
         out[n] = s;
     }
+#endif
 }
 
 typedef struct {

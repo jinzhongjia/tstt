@@ -31,6 +31,27 @@ static void check(int ok, const char *tab, const char *what) {
     if (!ok) { fails++; printf("FAIL [%s] %s\n", tab, what); }
 }
 
+static void t_row_sums(void) {
+    static const int Ks[] = {1, 3, 15, 16, 17, 31, 32, 33, 176, 1027};
+    char what[96];
+    for (unsigned c = 0; c < sizeof Ks / sizeof Ks[0]; c++) {
+        const int N = 7, K = Ks[c];
+        int8_t *q = malloc((size_t)N * K);
+        int32_t *out = malloc(sizeof(int32_t) * N);
+        for (int i = 0; i < N * K; i++) q[i] = irand();
+        tstt_row_sums(q, N, K, out);
+        int ok = 1;
+        for (int n = 0; n < N; n++) {
+            int32_t s = 0;
+            for (int k = 0; k < K; k++) s += q[(size_t)n * K + k];
+            if (out[n] != s) ok = 0;
+        }
+        snprintf(what, sizeof what, "row_sums N=%d K=%d exact", N, K);
+        check(ok, "dispatch", what);
+        free(q); free(out);
+    }
+}
+
 static void t_gemm_f32(const tstt_kernels *k) {
     static const int Ms[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 33}, Ns[] = {1, 3, 4, 5, 8, 17, 21, 37}, Ks[] = {4, 8, 12, 44, 176};
     char what[128];
@@ -557,6 +578,7 @@ static void t_cross(const tstt_kernels *k) {
 int main(void) {
     const tstt_kernels *tabs[8];
     int n = 0;
+    t_row_sums();
     tabs[n++] = &tstt_kernels_scalar;
     n += tstt_kernel_tables(tabs + n, 7);
     for (int i = 0; i < n; i++) {
