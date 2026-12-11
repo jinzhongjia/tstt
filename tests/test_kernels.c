@@ -456,10 +456,26 @@ static void t_invariance(const tstt_kernels *k) {
     }
 }
 
-/* f16 GEMM (tables with FP16 arithmetic): against a double reference on the f16-rounded operands (relative to
- * sum |x w|: f16 accumulation over 16 products per lane), and the same batch / column-split invariance, bit for bit. */
+/* f16 GEMM (tables with F16C / FP16 arithmetic): against a double reference on the f16-rounded operands (relative
+ * to sum |x w|: f16 accumulation over 16 products per lane on arm64), and the same batch / column-split invariance,
+ * bit for bit. */
+static float h2f(uint16_t h) { /* IEEE binary16 -> float (the reference; no __fp16 outside arm64) */
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1f, m = (uint32_t)(h & 0x3ff) << 13, bits;
+    if (e == 0) {
+        if (!m) bits = s;
+        else { /* subnormal: normalize */
+            e = 127 - 15 + 1;
+            while (!(m & 0x800000u)) m <<= 1, e--;
+            bits = s | (e << 23) | (m & 0x7fffffu);
+        }
+    } else if (e == 31) bits = s | 0x7f800000u | m;
+    else bits = s | ((e + 127 - 15) << 23) | m;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
 static void t_gemm_f16(const tstt_kernels *k) {
-#if defined(__aarch64__) /* f16 GEMMs exist only in arm64 tables; __fp16 widens the f16 operands for the reference */
     if (!k->gemm_f16) return;
     static const int Ms[] = {1, 2, 3, 4, 5, 7, 9, 33}, Ns[] = {1, 3, 4, 5, 17, 21, 37}, Ks[] = {8, 16, 48, 176, 520};
     char what[160];
@@ -475,8 +491,8 @@ static void t_gemm_f16(const tstt_kernels *k) {
                 for (int i = 0; i < N; i++) bias[i] = frand(1);
                 k->to_f16(X, M * K, Xh);
                 k->to_f16(W, N * K, Wh);
-                for (int i = 0; i < M * K; i++) Xr[i] = (float)((const __fp16 *)Xh)[i];
-                for (int i = 0; i < N * K; i++) Wr[i] = (float)((const __fp16 *)Wh)[i];
+                for (int i = 0; i < M * K; i++) Xr[i] = h2f(Xh[i]);
+                for (int i = 0; i < N * K; i++) Wr[i] = h2f(Wh[i]);
                 mat_t w = {N, K, 0, NULL, NULL, NULL, Wh, NULL};
                 k->gemm_f16(&w, bias, Xh, M, Y, 0, N);
                 double worst = 0;
@@ -519,17 +535,23 @@ static void t_gemm_f16(const tstt_kernels *k) {
             }
         snprintf(what, sizeof what, "gemm_f16 %dx%d: rows of M=1..8 calls and 16-aligned column splits == M=64 call", N, K);
         check(ok, k->name, what);
+        int okc = 1;
+        for (int M = 1; M <= 3; M += 2)
+            for (int n = 0; n < N; n++) {
+                k->gemm_f16(&w, bias, Xh, M, Y, n, n + 1);
+                for (int m = 0; m < M; m++)
+                    if (Y[(size_t)m * N + n] != Yb[(size_t)m * N + n]) okc = 0;
+            }
+        snprintf(what, sizeof what, "gemm_f16 %dx%d: single-column calls == full call", N, K);
+        check(okc, k->name, what);
         free(X); free(W); free(bias); free(Yb); free(Y); free(Xh); free(Wh);
     }
     float big[8] = {1e6f, -1e6f, 65504.f, -65520.f, 0.5f, -0.f, 1e-8f, 70000.f};
     uint16_t hb[8];
     k->to_f16(big, 8, hb);
     int okc = 1;
-    for (int i = 0; i < 8; i++) okc &= isfinite((float)((const __fp16 *)hb)[i]);
+    for (int i = 0; i < 8; i++) okc &= isfinite(h2f(hb[i]));
     check(okc, k->name, "to_f16 clamps to +-65504 (no inf)");
-#else
-    if (k->gemm_f16) check(0, k->name, "unexpected f16 GEMM outside arm64");
-#endif
 }
 
 static void t_add(const tstt_kernels *k) {

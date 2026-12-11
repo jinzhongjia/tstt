@@ -4,7 +4,7 @@
  *   path), tstt_kernels_dotprod (ARMv8.2 sdot) and tstt_kernels_fp16 (sdot + FP16 vector arithmetic: the f16 GEMM).
  *   The rest of the library is built for plain ARMv8.0, so one binary runs on a Cortex-A53/A72 (Raspberry Pi 3/4)
  *   and uses sdot / f16 FMA where the CPU has them. Without FP16 arithmetic, f16 weights are widened to f32 at load.
- * x86-64 (TSTT_DISPATCH_X86): tstt_kernels_vnni (AVX2+FMA+AVX-VNNI), tstt_kernels_avx2 (AVX2+FMA) and
+ * x86-64 (TSTT_DISPATCH_X86): tstt_kernels_vnni (AVX2+FMA+F16C+AVX-VNNI), tstt_kernels_avx2 (AVX2+FMA+F16C) and
  *   tstt_kernels_base (baseline x86-64, scalar code that the compiler may auto-vectorize with SSE2).
  * Otherwise: the single table tstt_kernels_default, built with whatever flags the compiler was given.
  *
@@ -67,7 +67,7 @@ extern const tstt_kernels tstt_kernels_base, tstt_kernels_avx2, tstt_kernels_vnn
 static int cpu_has_avx2(void) {
     unsigned a = 0, b = 0, c = 0, d = 0;
     if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
-    if (!((c >> 27) & 1) || !((c >> 28) & 1) || !((c >> 12) & 1)) return 0; /* OSXSAVE, AVX, FMA */
+    if (!((c >> 27) & 1) || !((c >> 28) & 1) || !((c >> 12) & 1) || !((c >> 29) & 1)) return 0; /* OSXSAVE, AVX, FMA, F16C */
     unsigned lo, hi;
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     (void)hi;
