@@ -11,6 +11,9 @@
 #define COHERE_SUB_STRIP 16
 #define COHERE_ATTN_QB   32
 #define COHERE_NPROMPT   6
+#define COHERE_CLIP_SAMPLES       (COHERE_MAX_CLIP_S * 16000)
+#define COHERE_SPLIT_OVERLAP_SAMPLES (5 * 16000)
+#define COHERE_ENERGY_WINDOW_SAMPLES 1600
 
 static inline size_t cohere_al64(size_t n) { return (n + 63) & ~(size_t)63; }
 
@@ -109,7 +112,6 @@ static int cohere_load(tstt_model *m, const uint32_t *hp, int flags) {
     c->unklang_id = (int)u[29];
     c->rms_eps_enc = fl[0]; c->rms_eps_dec = fl[1]; c->rope_theta_enc = fl[2]; c->rope_theta_dec = fl[3];
     c->n_langs = (int)n_langs;
-
     /* Validate all hyperparameters and cross-check header mirror */
     if (c->L_enc < 1 || c->L_enc > COHERE_MAX_ENC_L || c->L_dec < 1 || c->L_dec > COHERE_MAX_DEC_L ||
         c->H_enc < 1 || c->dk_enc < 16 || c->dk_enc > COHERE_MAX_DK || c->dk_enc % 16 || c->d_enc != c->H_enc * c->dk_enc || c->d_enc > 4096 ||
@@ -783,7 +785,7 @@ typedef struct {
 static int cohere_plan(const tstt_model *m, int n_samples, int nthreads, cohere_layout_t *lo) {
     const cohere_model_t *c = m->cohere;
     memset(lo, 0, sizeof *lo);
-    if (n_samples > COHERE_MAX_CLIP_S * 16000) return -1;
+    if (n_samples > COHERE_CLIP_SAMPLES) return -1;
     const int Tm = tstt_mel_frames_cohere(n_samples);
     if (Tm == 0) return 0;
     const int T1 = (Tm - 1) / 2 + 1, T2 = (T1 - 1) / 2 + 1, T = (T2 - 1) / 2 + 1;
@@ -878,8 +880,8 @@ static void cmel_task(void *a, int task, int th) {
                             t0, t1, j->mel, j->scr + (size_t)th * TSTT_MEL_SCRATCH_FLOATS);
 }
 
-static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples,
-                                   char *out, size_t out_cap) {
+static int cohere_transcribe_clip(const tstt_model *m, tstt_state *st, const float *audio, int n_samples,
+                                  char *out, size_t out_cap) {
     const cohere_model_t *c = m->cohere;
     cohere_layout_t lo;
     const int lr = cohere_plan(m, n_samples, st->nthreads, &lo);
@@ -1241,6 +1243,94 @@ static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const fl
         return -1;
     }
     return (int)cohere_decode_tokens(m, gen_toks, n_gen, out, out_cap);
+}
+
+/* ------------------------------------------------------------------ long audio: the reference's split
+ * Audio longer than clip - boundary is cut at the start of the quietest energy window in [idx + clip - boundary,
+ * idx + clip) (the reference's _find_split_point_energy), then every span is transcribed on its own and the texts
+ * are joined like the chunked path does (no space between Chinese / Japanese, one space otherwise). The reference
+ * split constants are fixed at 35 s / 5 s / 1600 samples, so a crafted model file cannot make the clip unbounded. */
+static int cohere_split_point(const float *x, int start, int end) {
+    const int len = end - start, W = COHERE_ENERGY_WINDOW_SAMPLES;
+    if (len <= W) return (start + end) / 2;
+    double best = INFINITY;
+    int q = start;
+    for (int i = 0; i < len - W; i += W) {
+        double s = 0;
+        for (int t = 0; t < W; t++) s += (double)x[start + i + t] * x[start + i + t];
+        const double e = sqrt(s / W);
+        if (e < best) { best = e; q = start + i; }
+    }
+    return q;
+}
+/* span boundaries [s[0], s[1], ...): span i is [s[i], s[i+1]); returns the number of spans (-1 on allocation failure) */
+static int cohere_split_audio(const float *x, int n, int **spans) {
+    const int step = COHERE_CLIP_SAMPLES - COHERE_SPLIT_OVERLAP_SAMPLES;
+    int cap = n / step + 4, ns = 0;
+    int *s = (int *)malloc(sizeof(int) * (size_t)(cap + 1));
+    if (!s) return -1;
+    s[0] = 0;
+    if (n <= COHERE_CLIP_SAMPLES - COHERE_SPLIT_OVERLAP_SAMPLES) {
+        s[1] = n;
+        *spans = s;
+        return 1;
+    }
+    int idx = 0;
+    while (idx < n) {
+        if (ns + 2 > cap) {
+            cap *= 2;
+            int *t = (int *)realloc(s, sizeof(int) * (size_t)(cap + 1));
+            if (!t) { free(s); return -1; }
+            s = t;
+        }
+        int sp;
+        if (idx + COHERE_CLIP_SAMPLES >= n) sp = n;
+        else {
+            const int a = idx + COHERE_CLIP_SAMPLES - COHERE_SPLIT_OVERLAP_SAMPLES > idx
+                              ? idx + COHERE_CLIP_SAMPLES - COHERE_SPLIT_OVERLAP_SAMPLES
+                              : idx;
+            const int e = idx + COHERE_CLIP_SAMPLES;
+            sp = e <= a ? idx + COHERE_CLIP_SAMPLES : cohere_split_point(x, a, e);
+            if (sp < idx + 1) sp = idx + 1;
+            if (sp > n) sp = n;
+        }
+        s[++ns] = sp;
+        idx = sp;
+    }
+    *spans = s;
+    return ns;
+}
+
+static int cohere_transcribe_state(const tstt_model *m, tstt_state *st, const float *audio, int n_samples,
+                                   char *out, size_t out_cap) {
+    int *spans = NULL;
+    const int ns = cohere_split_audio(audio, n_samples, &spans);
+    if (ns < 0) {
+        if (out_cap) out[0] = 0;
+        return -1;
+    }
+    size_t pos = 0;
+    int err = 0, sep_space = -1; /* -1 = undecided until the first non-empty span */
+    for (int i = 0; i < ns && !err; i++) {
+        const size_t prev = pos;
+        if (pos > 0 && sep_space != 0 && pos + 1 < out_cap) out[pos++] = ' ';
+        const int r = cohere_transcribe_clip(m, st, audio + spans[i], spans[i + 1] - spans[i], out + pos,
+                                            out_cap > pos ? out_cap - pos : 0);
+        if (r < 0) err = 1;
+        else if (r == 0) pos = prev;
+        else {
+            if (sep_space < 0) sep_space = !cohere_no_space_join(st, out + pos);
+            pos += (size_t)r;
+        }
+    }
+    free(spans);
+    if (err) {
+        if (out_cap) out[0] = 0;
+        return -1;
+    }
+    while (pos > 0 && out[pos - 1] == ' ') pos--;
+    if (out) out[pos] = 0;
+    return (int)pos;
 }
 
 #endif /* TSTT_COHERE */
