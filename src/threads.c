@@ -48,14 +48,13 @@ void tstt_pool_run(tstt_pool *p, int ntasks, void (*fn)(void *, int, int), void 
 #define SC_ADD(p, v) __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST)
 #define SC_LD(p) __atomic_load_n(p, __ATOMIC_SEQ_CST)
 #ifndef TSTT_SPIN_NS
-#define TSTT_SPIN_NS 2000000 /* ns a worker spins for the next job before sleeping on the condition variable.
-                              * A duration, not a poll count: 200k yields are ~0.6 ms on Apple Silicon but
-                              * ~9 ms of pause at 3 GHz on x86 (tens of ms at idle clocks on hybrid E/LPE
-                              * cores), so a count would mean a different spin on every CPU. Workers that
-                              * fall asleep between two back-to-back jobs cost 30-60 us of wake-up latency
-                              * each barrier (measured at 8-16 threads on Apple Silicon), which dominated
-                              * small GEMMs; spinning keeps them awake across a burst of jobs and still lets
-                              * an idle model sleep (no CPU burned) after it. */
+#define TSTT_SPIN_NS 150000 /* ns a worker spins for the next job before sleeping on the condition variable.
+                              * A duration, not a poll count: a fixed count is a different spin on every CPU
+                              * (pause is tens of ns on x86, yield is much cheaper on arm64). 150 us is several
+                              * times the 30-60 us cost of waking a worker that fell asleep between two
+                              * back-to-back jobs (measured at 8-16 threads on Apple Silicon), so it keeps
+                              * workers awake across a burst of jobs without burning cores for milliseconds;
+                              * an idle model still sleeps after it. */
 #endif
 #define LINE 64
 
